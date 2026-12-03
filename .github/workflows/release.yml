@@ -1,10 +1,10 @@
 name: Release
 
-# Vydání se vytvoří při každém pushi do masteru (verze = zkrácený hash commitu)
+# Vydání se vytvoří při každém pushi do větve main (verze = zkrácený hash commitu)
 # a při pushi tagu (verze = název tagu).
 on:
   push:
-    branches: [master]
+    branches: [main]
     tags: ['*']
 
 permissions:
