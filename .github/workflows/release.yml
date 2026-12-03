@@ -1,0 +1,80 @@
+name: Release
+
+# Vydání se vytvoří při každém pushi do masteru (verze = zkrácený hash commitu)
+# a při pushi tagu (verze = název tagu).
+on:
+  push:
+    branches: [master]
+    tags: ['*']
+
+permissions:
+  contents: write
+
+# Push commitu i s tagem spustí dva běhy nad stejným commitem – ať jdou po sobě.
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # kvůli tagům
+
+      - name: Určení verze
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            # tag mířící na tento commit má přednost, jinak zkrácený hash
+            version="$(git tag --points-at HEAD | head -n 1)"
+            [ -n "$version" ] || version="$(git rev-parse --short HEAD)"
+          fi
+          echo "Verze: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm test
+
+      - name: Build (NSIS instalátor + portable)
+        run: npm run dist:installer -- --publish never
+
+      - name: Příprava souborů
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir assets
+          for f in release/*.exe; do
+            case "$f" in
+              *Setup*) kind=setup ;;
+              *)       kind=portable ;;
+            esac
+            cp "$f" "assets/INAV-Debug-Tool-${VERSION}-${kind}.exe"
+          done
+          ls -l assets
+
+      - name: Vytvoření vydání
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release upload "$VERSION" assets/* --clobber
+          else
+            gh release create "$VERSION" assets/* \
+              --target "$GITHUB_SHA" \
+              --title "INAV Debug Tool $VERSION" \
+              --generate-notes
+          fi
