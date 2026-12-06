@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ADDRESSING_MODES, decodeSsd1306State, renderSsd1306, SSD1306_HEIGHT, SSD1306_WIDTH, type Ssd1306State } from '@shared/ssd1306'
-import { Icon } from '../components/ui'
+import { Button, Icon } from '../components/ui'
 
 export type OledColour = 'white' | 'blue' | 'yellowBlue'
 
@@ -89,6 +89,8 @@ export function Ssd1306StateList({ state }: { state: Ssd1306State }): ReactNode 
     ['Commands received', `${state.commandCount}, last ${hex(state.lastCommand)}`],
     ['Data bytes received', `${state.dataCount}`]
   ]
+  const [showUnknown, setShowUnknown] = useState(false)
+  const log = state.unknownLog
   return (
     <>
       <dl className="kv body-medium selectable">
@@ -102,7 +104,24 @@ export function Ssd1306StateList({ state }: { state: Ssd1306State }): ReactNode 
       {state.unknownCommands > 0 && (
         <div className="notice warn body-small" style={{ marginTop: 12 }}>
           <Icon name="info" className="sm" />
-          {state.unknownCommands === 255 ? '255 or more' : state.unknownCommands} command bytes were not SSD1306 commands. A command argument sent as data, or a different controller (SH1106, SSD1309) expected?
+          <div className="grow">
+            {state.unknownCommands === 255 ? '255 or more' : state.unknownCommands} command bytes were not SSD1306 commands. A command argument sent as data, or a different controller (SH1106, SSD1309) expected?
+            {log ? (
+              <div style={{ marginTop: 6 }}>
+                <Button variant="text" dense icon={showUnknown ? 'expand_less' : 'expand_more'} onClick={() => setShowUnknown(!showUnknown)}>
+                  {showUnknown ? 'Hide the commands' : 'Show the commands'}
+                </Button>
+                {showUnknown && (
+                  <div className="mono selectable" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>
+                    {state.unknownCommands > log.length && <div>The latest {log.length}, oldest first:</div>}
+                    {log.map(hex).join(' ')}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div style={{ marginTop: 6 }}>Bridge firmware 0.6 or newer can list them; flash the firmware from the firmware folder.</div>
+            )}
+          </div>
         </div>
       )}
     </>

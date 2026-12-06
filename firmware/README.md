@@ -59,7 +59,7 @@ middle of a transaction (flight controller reset), the bridge releases both line
 | Kind | Behaviour |
 | --- | --- |
 | 0 register map | Like most sensors and EEPROMs: a write starts with 0, 1 or 2 register-address bytes (MSB first), the rest is data; a read returns data from the register pointer; the pointer auto-increments and wraps at the end of the memory. Every byte has a write mask: the master can change only the bits set in it (`0xFF` read/write, `0x00` read-only). With flag bit 1 a write is a list of (register address, value) pairs without auto-increment, as Bosch sensors such as the BMP280 expect (firmware 0.2). |
-| 1 SSD1306 | Interprets control bytes and commands, keeps the 128×64 display RAM. Memory image: 1024 bytes of display RAM (page × 128 + segment), then 32 bytes of controller state (`Ssd1306State` in `src/device.h`). A read returns the status byte. Scrolling is accepted but not simulated. |
+| 1 SSD1306 | Interprets control bytes and commands, keeps the 128×64 display RAM. Memory image: 1024 bytes of display RAM (page × 128 + segment), then 32 bytes of controller state (`Ssd1306State` in `src/device.h`), then (firmware 0.6) the command bytes it did not know: one byte with the ring index the next one goes to and a ring of the latest 32. A read returns the status byte. Scrolling is accepted but not simulated. |
 | 2 PCF8574 | 8-bit quasi-bidirectional port without registers. Every written byte sets the output latch, every read byte returns the pins. Memory image: byte 0 output latch (0xFF after power-on), byte 1 levels forced from outside (written by the PC; 0 = pulled low, 0xFF initially). Pins = latch AND outside levels. INT is not simulated. |
 | 3 sample | A sensor without registers (TE MS4525DO, Honeywell HSC / SSC / ABP): every read starts at the first byte of the latest sample; bytes past its end read 0xFF; writes are acknowledged and ignored. Memory image: byte 0 stale mask, bytes 2-3 sample period in µs (u16, 0 = never stale), sample from byte 4. A read that follows another one sooner than the sample period gets the stale mask ORed into its first byte. Firmware 0.4. |
 
@@ -91,10 +91,20 @@ Per device, changeable at any time:
 
 Delays up to 10 s, SDA delay up to 100 µs.
 
+### Faults
+
+Things a device does wrong on purpose, to see how the flight controller copes (`DEV_FAULT`, firmware 0.5). Every fault
+has a rate, `count` out of `of`: each time it could happen the I2C core rolls the dice, so it happens at random with
+that probability, not every n-th time. `0` out of anything switches it off, `of` out of `of` makes it permanent.
+
+| Fault | What happens |
+| --- | --- |
+| 0 no answer | The address is not acknowledged, as if the device were not there for this transaction (the dice are rolled for every START that addresses the device, repeated ones too). The memory is not touched. Counted per device, apart from busy NACKs and from addresses nobody is behind. |
+
 ### Limits, and what has not been measured
 
 The logic is tested on the PC (`hosttest`) at 100, 400 and 800 kHz with a simulated master, including clock
-stretching, busy times, measurements and read-to-clear, recovery from an abandoned transaction and the atomicity of
+stretching, busy times, faults, measurements and read-to-clear, recovery from an abandoned transaction and the atomicity of
 both directions. The firmware
 builds for the ESP32 and the whole engine is linked into RAM. **It has not been run on real hardware yet**: the
 reaction time of the polling loop (expected around 0.1-0.2 µs per sample at 240 MHz) and with it the highest bus
@@ -117,7 +127,7 @@ Little-endian. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `cmd` .. end o
 | --- | --- | --- | --- |
 | 0x01 | HELLO | – | protocol u8, fw major u8, fw minor u8, chip u8 (0 PC, 1 ESP32), cpu MHz u16, SDA pin u8, SCL pin u8, max payload u16, max device memory u16, max devices u8, device kinds u8, baud u32, ticks per µs u32, max atomic write u16 |
 | 0x02 | RESET | – | – (removes all devices, trace off) |
-| 0x04 | GET_STATS | – | starts u32, unanswered addresses u32, stalled transactions u32, dropped trace entries u32, uptime ms u32, trace on u8, device count u8, then per device: addr u8, online u8, seq u32, transactions u32, bytes written u32, bytes read u32, busy NACKs u32 |
+| 0x04 | GET_STATS | – | starts u32, unanswered addresses u32, stalled transactions u32, dropped trace entries u32, uptime ms u32, trace on u8, device count u8, then per device: addr u8, online u8, seq u32, transactions u32, bytes written u32, bytes read u32, busy NACKs u32, fault NACKs u32 (26 bytes per device; 22 without the last counter before firmware 0.5) |
 | 0x05 | TRACE | on u8 | – |
 | 0x10 | DEV_ADD | addr u8, kind u8, register address bytes u8, flags u8 (bit 0 auto-increment, bit 1 writes are register/value pairs), memory size u16, timing | memory size u16. The device starts offline, zeroed (SSD1306: datasheet reset state), fully writable. |
 | 0x11 | DEV_REMOVE | addr u8 | – |
@@ -125,6 +135,7 @@ Little-endian. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `cmd` .. end o
 | 0x13 | DEV_ONLINE | addr u8, online u8 | – (online restarts the power-on delay) |
 | 0x14 | DEV_READ_CLEAR | addr u8, then per rule: first u16, last u16, target u16, mask u8 (0-4 rules, replaces all) | – (register maps only, firmware 0.3) |
 | 0x15 | DEV_MEASURE | addr u8 alone switches it off; else trigReg u16, trigMask u8, trigValue u8, delayUs u32, clearReg u16, clearMask u8, setReg u16, setMask u8, condReg u16, condMask u8, copyDst u16, copySrc u16, copyLen u8 (≤ 16) | – (register maps only, firmware 0.3) |
+| 0x16 | DEV_FAULT | addr u8, fault u8 (0 no answer), count u16, of u16 (count ≤ of; count 0 = off) | – (firmware 0.5) |
 | 0x20 | MEM_WRITE | addr u8, space u8 (0 memory, 1 write mask), offset u16, data (≤ 64 bytes) | seq u32 |
 | 0x21 | MEM_READ | addr u8, space u8, offset u16, length u16, if-not-seq u32 (0xFFFFFFFF = always) | seq u32, data. Status NOT_MODIFIED (and only seq) when the memory still has generation if-not-seq. |
 | 0x70 | EVT_TRACE (event) | | dropped u32, then entries u32 |
@@ -139,7 +150,7 @@ followed by one raw entry with the time in units of 256 ticks), 2 written byte, 
 by the master), 4 STOP, 5 transaction abandoned.
 
 Typical session: `HELLO`, `RESET`, per device `DEV_ADD` → `MEM_WRITE` of the write mask and of the reset values →
-(`DEV_READ_CLEAR`, `DEV_MEASURE`) → `DEV_ONLINE`, then `GET_STATS` periodically and `MEM_READ` of the devices whose `seq` changed.
+(`DEV_READ_CLEAR`, `DEV_MEASURE`, `DEV_FAULT`) → `DEV_ONLINE`, then `GET_STATS` periodically and `MEM_READ` of the devices whose `seq` changed.
 
 ## Without hardware
 

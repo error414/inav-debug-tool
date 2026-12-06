@@ -27,10 +27,13 @@ enum : uint8_t {
 constexpr uint32_t MAX_MEM = 4096;
 constexpr uint32_t MAX_DEVICES = 16;
 
-// SSD1306 memory image: display RAM (8 pages x 128 segments) followed by the controller state.
+// SSD1306 memory image: display RAM (8 pages x 128 segments), the controller state, and the command bytes the
+// controller did not know (firmware 0.6): the index the next one goes to, then a ring of the latest ones.
 constexpr uint32_t SSD1306_RAM = 1024;
 constexpr uint32_t SSD1306_STATE = 1024;
-constexpr uint32_t SSD1306_MEM = 1056;
+constexpr uint32_t SSD1306_UNKNOWN = 1056;
+constexpr uint32_t SSD1306_UNKNOWN_MAX = 32;  // power of two
+constexpr uint32_t SSD1306_MEM = SSD1306_UNKNOWN + 1 + SSD1306_UNKNOWN_MAX;
 enum Ssd1306State : uint8_t {
   S_DISPLAY_ON = 0,
   S_CONTRAST,
@@ -101,6 +104,19 @@ struct Measure {
   uint64_t delay = 0;  // HAL ticks
 };
 
+/** Faults the device shows on purpose, set by the PC. */
+enum FaultType : uint8_t {
+  FAULT_NO_ANSWER = 0,  // the address is not acknowledged, as if the device were not there for one transaction
+  FAULT_COUNT
+};
+struct Faults {
+  /**
+   * FAULT_NO_ANSWER, as a threshold for a random number below 2^31: 0 never, 2^31 always. The protocol side
+   * turns "count out of" into it, so the I2C core gets by with one comparison.
+   */
+  uint32_t noAnswerBelow = 0;
+};
+
 /** Everything in HAL ticks, converted by the protocol side. */
 struct Timing {
   uint32_t addrStretch;   // SCL held low before the address is acknowledged
@@ -123,6 +139,7 @@ struct Device {
   Timing timing = {};
   ReadClearSet readClear;
   Measure measure;
+  Faults faults;
 
   /**
    * Sequence lock of `mem`. Odd while the I2C core is changing the memory, incremented again when it is done,
@@ -152,6 +169,7 @@ struct Device {
   volatile uint32_t bytesWritten = 0;
   volatile uint32_t bytesRead = 0;
   volatile uint32_t busyNacks = 0;
+  volatile uint32_t faultNacks = 0;  // addresses not acknowledged because of a simulated fault
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -220,7 +238,12 @@ ENGINE_INLINE void ssd1306Exec(uint8_t* st, uint8_t c, const uint8_t* a) {
   else if (c == 0xDB) st[S_VCOMH] = a[0];
   else if (c == 0xE3 || c == 0x23 || c == 0xD6 || c == 0xA3 || c == 0x26 || c == 0x27 || c == 0x29 || c == 0x2A) {
     // NOP, fade / zoom and scroll setup: accepted, not modelled
-  } else if (st[S_UNKNOWN_CMDS] != 0xFF) st[S_UNKNOWN_CMDS]++;
+  } else {
+    uint8_t* log = st + (SSD1306_UNKNOWN - SSD1306_STATE);
+    log[1 + log[0]] = c;
+    log[0] = (log[0] + 1) & (SSD1306_UNKNOWN_MAX - 1);
+    if (st[S_UNKNOWN_CMDS] != 0xFF) st[S_UNKNOWN_CMDS]++;
+  }
 }
 
 ENGINE_INLINE void ssd1306Write(Device* d, uint8_t b) {

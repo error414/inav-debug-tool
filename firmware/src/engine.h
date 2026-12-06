@@ -92,6 +92,7 @@ class Engine {
   Device* measuring_[MAX_MEASURING] = {};
   uint32_t measuringCount_ = 0;
   uint64_t t64_ = 0;
+  uint32_t rng_ = 0x9E3779B9;  // xorshift32 behind the simulated faults
   uint32_t last32_ = 0;
 
   uint32_t ring_[TRACE_SIZE];

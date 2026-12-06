@@ -21,6 +21,7 @@ inline void wr32(uint8_t* p, uint32_t v) {
 constexpr uint32_t MAX_DELAY_US = 10000000;
 constexpr uint32_t TIMING_BYTES = 24;
 constexpr uint32_t TRACE_PER_FRAME = 256;
+constexpr uint32_t STATS_PER_DEVICE = 26;
 /**
  * Largest memory write applied in one piece. The I2C core copies it between two polls of the bus, so it has to
  * stay well below the time between a START condition and the first clock edge (0.6 us at 400 kHz).
@@ -218,11 +219,12 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
         wr32(q + 10, d->bytesWritten);
         wr32(q + 14, d->bytesRead);
         wr32(q + 18, d->busyNacks);
-        q += 22;
+        wr32(q + 22, d->faultNacks);
+        q += STATS_PER_DEVICE;
         n++;
       }
       out[21] = (uint8_t)n;
-      return reply(cmd, seq, ST_OK, 22 + 22 * n);
+      return reply(cmd, seq, ST_OK, 22 + STATS_PER_DEVICE * n);
     }
 
     case CMD_TRACE: {
@@ -382,6 +384,24 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       op.dst = (uint8_t*)&d->measure;
       op.src = (const uint8_t*)&ms;
       op.len = sizeof(Measure);
+      return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
+    }
+
+    case CMD_DEV_FAULT: {
+      // addr, fault type, count u16, of u16: the fault happens at random, `count` times out of `of`. 0 of anything
+      // (also 0 of 0) switches it off.
+      if (len != 6) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      const uint32_t count = rd16(p + 2), of = rd16(p + 4);
+      if (p[1] >= FAULT_COUNT || count > of) return reply(cmd, seq, ST_BAD_ARG);
+      Faults faults = d->faults;  // only this core writes the configuration, through the mailbox
+      faults.noAnswerBelow = count ? (uint32_t)(((uint64_t)count << 31) / of) : 0;
+      Op op;
+      op.type = OP_COPY;
+      op.dst = (uint8_t*)&d->faults;
+      op.src = (const uint8_t*)&faults;
+      op.len = sizeof(Faults);
       return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
     }
 

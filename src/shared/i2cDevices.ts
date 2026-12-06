@@ -1,4 +1,4 @@
-import { I2cKind, NO_DELAYS, type MeasureRule, type ReadClearRule, type BridgeDeviceStats, type BridgeInfo, type BridgeStats, type I2cTiming, type I2cTraceRecord } from './i2cBridge'
+import { I2cKind, MAX_FAULT_OF, NO_DELAYS, type MeasureRule, type ReadClearRule, type BridgeDeviceStats, type BridgeInfo, type BridgeStats, type I2cTiming, type I2cTraceRecord } from './i2cBridge'
 import { BMP280_MEM_SIZE, BMP280_REGISTERS, bmp280Behaviour, describeBmp280, BMP280_MEASURE, bmp280MeasureUs } from './bmp280'
 import { describeIst8310, IST8310_MEASURE, IST8310_MEM_SIZE, IST8310_READ_CLEAR, IST8310_REGISTERS, ist8310Behaviour } from './ist8310'
 import { describeMs4525, MS4525_MEM_SIZE, ms4525Behaviour } from './ms4525'
@@ -72,6 +72,22 @@ export interface I2cDeviceType {
   describe?: (memory: Uint8Array) => [string, string][]
 }
 
+/** How often a fault happens: at random, `count` times out of `of`. */
+export interface I2cFaultRate {
+  count: number
+  of: number
+}
+
+/** Things a device does wrong on purpose, to see how the flight controller copes. */
+export interface I2cFaults {
+  /** The device does not acknowledge its address, as if it were not there for one transaction. */
+  noAnswer: I2cFaultRate
+}
+
+export const NO_FAULTS: I2cFaults = { noAnswer: { count: 0, of: 10 } }
+
+export const validFaultRate = (r: I2cFaultRate): boolean => Number.isInteger(r.count) && Number.isInteger(r.of) && r.of >= 1 && r.of <= MAX_FAULT_OF && r.count >= 0 && r.count <= r.of
+
 /** A device placed on the simulated bus. */
 export interface I2cDeviceConfig {
   id: string
@@ -80,11 +96,23 @@ export interface I2cDeviceConfig {
   online: boolean
   timing: I2cTiming
   params?: Record<string, number>
+  faults?: I2cFaults
+}
+
+/** The faults of a device; anything missing or impossible counts as no fault. */
+export function deviceFaults(device: I2cDeviceConfig): I2cFaults {
+  const noAnswer = device.faults?.noAnswer
+  return { noAnswer: noAnswer && validFaultRate(noAnswer) ? { count: noAnswer.count, of: noAnswer.of } : { ...NO_FAULTS.noAnswer } }
 }
 
 export const SSD1306_RAM_SIZE = 1024
 export const SSD1306_STATE_OFFSET = 1024
-export const SSD1306_MEM_SIZE = 1056
+/** Where the controller state ends; all there is before bridge firmware 0.6. */
+export const SSD1306_STATE_END = 1056
+/** Command bytes the controller did not know (firmware 0.6): index of the next entry, then a ring of the latest. */
+export const SSD1306_UNKNOWN_OFFSET = 1056
+export const SSD1306_UNKNOWN_MAX = 32
+export const SSD1306_MEM_SIZE = SSD1306_UNKNOWN_OFFSET + 1 + SSD1306_UNKNOWN_MAX
 
 /** PCF8574 memory image kept by the bridge. */
 export const PCF8574_LATCH = 0
@@ -273,7 +301,7 @@ export function deviceParams(type: I2cDeviceType, device: I2cDeviceConfig): Reco
 let nextDeviceId = 1
 export function newI2cDevice(type: I2cDeviceType, taken: number[]): I2cDeviceConfig {
   const address = type.addresses.find((a) => !taken.includes(a)) ?? type.addresses[0]
-  return { id: `${Date.now().toString(36)}-${nextDeviceId++}`, type: type.id, address, online: true, timing: { ...type.timing }, params: defaultParams(type) }
+  return { id: `${Date.now().toString(36)}-${nextDeviceId++}`, type: type.id, address, online: true, timing: { ...type.timing }, params: defaultParams(type), faults: structuredClone(NO_FAULTS) }
 }
 
 export const hexAddress = (address: number): string => `0x${address.toString(16).toUpperCase().padStart(2, '0')}`

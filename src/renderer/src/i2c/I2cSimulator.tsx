@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BRIDGE_DEFAULT_BAUD, MAX_DELAY_US, MAX_SDA_DELAY_NS, type I2cTiming } from '@shared/i2cBridge'
+import { BRIDGE_DEFAULT_BAUD, MAX_DELAY_US, MAX_FAULT_OF, MAX_SDA_DELAY_NS, type I2cTiming } from '@shared/i2cBridge'
 import {
   decodePcf8574,
+  deviceFaults,
   deviceType,
   hexAddress,
   I2C_DEVICE_TYPES,
@@ -10,8 +11,10 @@ import {
   PCF8574_INPUTS,
   SSD1306_RAM_SIZE,
   validateDevices,
+  validFaultRate,
   type I2cDeviceConfig,
   type I2cDeviceType,
+  type I2cFaults,
   type I2cMemorySnapshot,
   type I2cSimSettings,
   type I2cSimStatus,
@@ -112,6 +115,67 @@ function TimingEditor({ device, type, onChange }: { device: I2cDeviceConfig; typ
           }}
         >
           Datasheet values
+        </Button>
+      </div>
+    </>
+  )
+}
+
+/** Faults the device shows on purpose. Each has a rate: how many times out of how many, at random. */
+function FaultEditor({ device, dropped, onChange }: { device: I2cDeviceConfig; dropped: number | undefined; onChange: (faults: I2cFaults) => void }): ReactNode {
+  const faults = deviceFaults(device)
+  const { count, of } = faults.noAnswer
+  // Text being typed; the device only gets a pair of numbers that makes sense.
+  const [draft, setDraft] = useState<{ count?: string; of?: string }>({})
+  const text = { count: draft.count ?? String(count), of: draft.of ?? String(of) }
+  const parse = (t: { count: string; of: string }): { count: number; of: number } | null => {
+    if (!/^\d+$/.test(t.count.trim()) || !/^\d+$/.test(t.of.trim())) return null
+    const rate = { count: Number(t.count), of: Number(t.of) }
+    return validFaultRate(rate) ? rate : null
+  }
+  const valid = parse(text) !== null
+  const edit = (next: { count?: string; of?: string }): void => {
+    const merged = { ...draft, ...next }
+    setDraft(merged)
+    const rate = parse({ count: merged.count ?? String(count), of: merged.of ?? String(of) })
+    if (rate) onChange({ ...faults, noAnswer: rate })
+  }
+  const percent = (count / of) * 100
+  return (
+    <>
+      <div className="form-grid">
+        <TextField
+          label="No answer"
+          mono
+          value={text.count}
+          invalid={!valid}
+          fieldTitle="How many times the device does not acknowledge its address. 0 switches the fault off."
+          trailing={<span className="body-small muted">times</span>}
+          onChange={(v) => edit({ count: v })}
+          onBlur={() => setDraft({})}
+        />
+        <TextField
+          label="Out of"
+          mono
+          value={text.of}
+          invalid={!valid}
+          fieldTitle={`Out of how many times it is addressed, 1 to ${MAX_FAULT_OF}. Must not be less than the number on the left.`}
+          trailing={<span className="body-small muted">addressings</span>}
+          onChange={(v) => edit({ of: v })}
+          onBlur={() => setDraft({})}
+        />
+      </div>
+      <div className="row" style={{ marginTop: 12 }}>
+        <span className="body-small muted grow">
+          {count === 0
+            ? 'The device always answers.'
+            : count === of
+              ? 'The device never answers.'
+              : `At random the device stays silent when addressed, ${percent.toFixed(percent < 10 ? 1 : 0)} % of the time; the flight controller sees a missing device.`}
+          {dropped !== undefined && dropped > 0 && ` Not answered so far: ${dropped}.`}
+        </span>
+        <Button variant="text" dense icon="restart_alt" disabled={count === 0} onClick={() => edit({ count: '0' })}>
+          No faults
         </Button>
       </div>
     </>
@@ -413,7 +477,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                   <div className="ac-text">
                     <div className="label-large">{type?.name ?? d.type}</div>
                     <div className="body-small muted mono">address {hexAddress(d.address)}</div>
-                    <div className="body-small muted">{live ? `${live.transactions} transactions${live.busyNacks ? ` · ${live.busyNacks} refused while busy` : ''}` : running ? 'not on the bus yet' : 'simulator stopped'}</div>
+                    <div className="body-small muted">{live ? `${live.transactions} transactions${live.busyNacks ? ` · ${live.busyNacks} refused while busy` : ''}${live.faultNacks ? ` · ${live.faultNacks} not answered (fault)` : ''}` : running ? 'not on the bus yet' : 'simulator stopped'}</div>
                   </div>
                   <span onClick={(e) => e.stopPropagation()} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
                     <Switch checked={d.online} onChange={(online) => updateDevice({ ...d, online })} title={d.online ? 'Answers on the bus' : 'Unplugged: the address is not acknowledged'} />
@@ -527,6 +591,10 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                   <div className="section">
                     <h3>Timing</h3>
                     <TimingEditor key={selected.id} device={selected} type={selectedType} onChange={(timing) => updateDevice({ ...selected, timing })} />
+                  </div>
+                  <div className="section">
+                    <h3>Faults</h3>
+                    <FaultEditor key={selected.id} device={selected} dropped={selectedStatus?.faultNacks} onChange={(faults) => updateDevice({ ...selected, faults })} />
                   </div>
                 </>
               ) : (

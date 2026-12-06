@@ -414,6 +414,58 @@ static void testTiming() {
   CHECK(bus.read(0x40, {0x01}, 1).data == Bytes({0x55}));
 }
 
+static void testFaults() {
+  SECTION("faults");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x40, KIND_REGMAP, 16) == ST_OK);
+  auto setFault = [](uint8_t addr, uint8_t fault, uint32_t count, uint32_t of) {
+    Bytes p = {addr, fault};
+    put16(p, count);
+    put16(p, of);
+    return request(CMD_DEV_FAULT, p).status;
+  };
+  auto deviceStat = [](uint32_t offset) { return get32(request(CMD_GET_STATS).data, 22 + offset); };
+  const uint32_t unanswered = get32(request(CMD_GET_STATS).data, 4);
+
+  // Every time: the device is on the bus and never there.
+  CHECK(setFault(0x40, FAULT_NO_ANSWER, 1, 1) == ST_OK);
+  for (int i = 0; i < 20; i++) CHECK(!bus.write(0x40, {0x01, 0x55}).ok);
+  CHECK(deviceStat(22) == 20 && deviceStat(6) == 0);
+  CHECK(memRead(0x40, 1, 1).data == Bytes({0x00}));
+
+  // Never: 0 of anything switches the fault off.
+  CHECK(setFault(0x40, FAULT_NO_ANSWER, 0, 7) == ST_OK);
+  for (int i = 0; i < 50; i++) CHECK(bus.write(0x40, {0x01, 0x55}).ok);
+  CHECK(deviceStat(22) == 20 && deviceStat(6) == 50);
+
+  // 1 of 4, at random: about a quarter of many transactions, and a transaction that is answered is complete.
+  CHECK(setFault(0x40, FAULT_NO_ANSWER, 1, 4) == ST_OK);
+  int silent = 0, longestAnswered = 0, run = 0;
+  for (int i = 0; i < 1000; i++) {
+    const sim::Result r = bus.read(0x40, {}, 1);
+    if (r.ok) {
+      CHECK(r.data.size() == 1);
+      if (++run > longestAnswered) longestAnswered = run;
+    } else {
+      silent++;
+      run = 0;
+    }
+  }
+  std::printf("  no answer 1 of 4: %d of 1000 addresses not acknowledged, longest run of answers %d\n", silent, longestAnswered);
+  CHECK(silent > 180 && silent < 320);
+  CHECK(longestAnswered > 3);  // not simply every fourth
+  CHECK(deviceStat(22) == 20u + silent);
+  // Not counted as an address nobody is behind, nor as a refusal while busy.
+  CHECK(get32(request(CMD_GET_STATS).data, 4) == unanswered && deviceStat(18) == 0);
+
+  CHECK(setFault(0x40, FAULT_NO_ANSWER, 0, 0) == ST_OK);
+  CHECK(setFault(0x40, FAULT_NO_ANSWER, 3, 2) == ST_BAD_ARG);
+  CHECK(setFault(0x40, FAULT_NO_ANSWER, 1, 0) == ST_BAD_ARG);
+  CHECK(setFault(0x40, FAULT_COUNT, 1, 2) == ST_BAD_ARG);
+  CHECK(setFault(0x41, FAULT_NO_ANSWER, 1, 2) == ST_NO_DEVICE);
+  CHECK(request(CMD_DEV_FAULT, {0x40, 0}).status == ST_BAD_ARG);
+}
+
 static void testSsd1306() {
   SECTION("SSD1306");
   CHECK(request(CMD_RESET).status == ST_OK);
@@ -454,6 +506,14 @@ static void testSsd1306() {
   CHECK(memRead(0x3C, 7 * 128, 2).data == Bytes({0xAA, 0xBB}));
   CHECK(bus.write(0x3C, {0x00, 0xFF}).ok);  // not a command
   CHECK(memRead(0x3C, SSD1306_STATE + S_UNKNOWN_CMDS, 1).data == Bytes({1}));
+  // The bytes it did not know are kept for the PC: where the next one goes, then the ring of the latest 32.
+  CHECK(memRead(0x3C, SSD1306_UNKNOWN, 3).data == Bytes({1, 0xFF, 0x00}));
+  Bytes odd = {0x00};
+  for (int i = 0; i < 33; i++) odd.push_back(0xF0);  // 34 unknown bytes so far: the ring went round once
+  odd.push_back(0xE4);
+  CHECK(bus.write(0x3C, odd).ok);
+  CHECK(memRead(0x3C, SSD1306_STATE + S_UNKNOWN_CMDS, 1).data == Bytes({35}));
+  CHECK(memRead(0x3C, SSD1306_UNKNOWN, 5).data == Bytes({3, 0xF0, 0xF0, 0xE4, 0xF0}));
 }
 
 static void testPcf8574() {
@@ -670,6 +730,7 @@ int main() {
   testWritePairs();
   testSensorRules();
   testTiming();
+  testFaults();
   testSsd1306();
   testPcf8574();
   testSample();

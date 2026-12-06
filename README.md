@@ -73,7 +73,8 @@ devices to be, mirrors their memory and can change it at any time.
 1. Flash the bridge: `cd firmware && pio run -e esp32dev -t upload`.
 2. Pick the serial port of the ESP32 (921600 Bd unless changed in `firmware/platformio.ini`).
 3. **Add** a device, choose its address and, if needed, its timing: clock stretching, busy time after a write,
-   power-on delay, SDA output delay. The defaults follow the datasheet of the part.
+   power-on delay, SDA output delay. The defaults follow the datasheet of the part. Under **Faults** a device can be
+   made to stay silent at random when addressed, a given number of times out of a given number (bridge firmware 0.5).
 4. **Start**. The device appears on the bus; its switch unplugs it without removing it. Edits take effect immediately.
 
 Reads and writes are atomic in both directions: a memory write from the app is applied between two bus transactions,

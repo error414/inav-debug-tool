@@ -9,9 +9,11 @@ import {
   crc16,
   decodeStats,
   encodeDeviceAdd,
+  encodeFault,
   encodeFrame,
   encodeMemRead,
   encodeTiming,
+  I2cFault,
   I2cKind,
   MemSpace,
   NO_DELAYS,
@@ -21,7 +23,7 @@ import {
   encodeReadClear,
   type BridgeFrame
 } from '@shared/i2cBridge'
-import { buildResetImage, buildWriteMask, decodePcf8574, deviceType, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
+import { buildResetImage, buildWriteMask, decodePcf8574, deviceFaults, deviceType, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
 import { BMP280_NEXT, BMP280_REG, bmp280Behaviour, bmp280Compensate, bmp280MeasureUs, bmp280Raw, decodeBmp280 } from '@shared/bmp280'
 import { decodeIst8310, IST8310_NEXT, IST8310_REG, ist8310Behaviour, ist8310Raw } from '@shared/ist8310'
 import { airspeedMs, decodeMs4525, ms4525Behaviour, ms4525PressureRaw, ms4525TemperatureRaw } from '@shared/ms4525'
@@ -82,7 +84,22 @@ describe('bridge framing', () => {
     v.setUint32(32, 77, true)
     const stats = decodeStats(data)
     expect(stats).toMatchObject({ starts: 1234, timeouts: 2, traceOn: true })
-    expect(stats.devices).toEqual([{ address: 0x3c, online: true, seq: 0x01000002, transactions: 0, bytesWritten: 77, bytesRead: 0, busyNacks: 0 }])
+    expect(stats.devices).toEqual([{ address: 0x3c, online: true, seq: 0x01000002, transactions: 0, bytesWritten: 77, bytesRead: 0, busyNacks: 0, faultNacks: 0 }])
+  })
+
+  it('decodes the longer device records of firmware 0.5 and describes a fault to it', () => {
+    const data = new Uint8Array(22 + 2 * 26)
+    const v = new DataView(data.buffer)
+    data[21] = 2
+    data[22] = 0x76
+    v.setUint32(22 + 22, 9, true)
+    data[22 + 26] = 0x0e
+    v.setUint32(22 + 26 + 18, 3, true)
+    expect(decodeStats(data).devices.map((d) => [d.address, d.busyNacks, d.faultNacks])).toEqual([
+      [0x76, 0, 9],
+      [0x0e, 3, 0]
+    ])
+    expect(Array.from(encodeFault(0x76, I2cFault.NO_ANSWER, 3, 1000))).toEqual([0x76, 0, 3, 0, 0xe8, 0x03])
   })
 })
 
@@ -175,6 +192,11 @@ describe('device definitions', () => {
     expect(validateDevices([a, b])).toBeNull()
     expect(validateDevices([a, { ...b, address: 0x3c }])).toMatch(/share/)
     expect(validateDevices([{ ...a, address: 0x03 }])).toMatch(/not a usable/)
+    // A new device has no faults; one saved before faults existed, or with an impossible rate, has none either.
+    expect(deviceFaults(a).noAnswer.count).toBe(0)
+    expect(deviceFaults({ ...a, faults: undefined })).toEqual(deviceFaults(a))
+    expect(deviceFaults({ ...a, faults: { noAnswer: { count: 5, of: 3 } } }).noAnswer.count).toBe(0)
+    expect(deviceFaults({ ...a, faults: { noAnswer: { count: 1, of: 3 } } }).noAnswer).toEqual({ count: 1, of: 3 })
   })
 })
 
@@ -213,6 +235,26 @@ describe('SSD1306 picture', () => {
     s[13] = 1
     s[11] = 8
     expect(lit(renderSsd1306(mem))).toEqual([[2, 3]])
+  })
+
+  it('lists the command bytes the controller did not know, oldest first, when the bridge keeps them', () => {
+    const mem = blank()
+    const s = mem.subarray(SSD1306_STATE_OFFSET)
+    expect(decodeSsd1306State(mem).unknownLog).toEqual([])
+    s[22] = 2
+    mem[SSD1306_UNKNOWN_OFFSET] = 2
+    mem.set([0xff, 0xe4], SSD1306_UNKNOWN_OFFSET + 1)
+    expect(decodeSsd1306State(mem).unknownLog).toEqual([0xff, 0xe4])
+    // 35 so far: the ring went round, the next entry goes to index 3, where the oldest one kept is.
+    s[22] = 35
+    mem[SSD1306_UNKNOWN_OFFSET] = 3
+    mem.fill(0xf0, SSD1306_UNKNOWN_OFFSET + 1, SSD1306_UNKNOWN_OFFSET + 33)
+    mem[SSD1306_UNKNOWN_OFFSET + 1 + 2] = 0xe4
+    mem[SSD1306_UNKNOWN_OFFSET + 1 + 3] = 0xa9
+    const log = decodeSsd1306State(mem).unknownLog!
+    expect([log.length, log[0], log[31]]).toEqual([32, 0xa9, 0xe4])
+    // Bridge firmware before 0.6 has no such list.
+    expect(decodeSsd1306State(mem.subarray(0, 1056))).toMatchObject({ unknownCommands: 35, unknownLog: null })
   })
 
   it('applies inversion, "entire display on" and the multiplex ratio', () => {
@@ -514,7 +556,7 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
 
   it('answers HELLO', async () => {
     const info = await client.hello(2000)
-    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.4' })
+    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.6' })
     expect(info.kinds).toBeGreaterThan(I2cKind.SSD1306)
   })
 
@@ -694,6 +736,41 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     expect(new Set(reads.map((r) => r.bytes[0] >> 6))).toEqual(new Set([0, 2]))
     await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x28))
   }, 15000)
+
+  it('makes a device stay silent at random, as often as asked', async () => {
+    const pcf = deviceType('pcf8574')!
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x20, kind: pcf.kind, regAddrBytes: 0, autoIncrement: false, memSize: pcf.memSize, timing: pcf.timing }))
+    const device = async (): Promise<{ transactions: number; faultNacks: number }> => (await client.stats()).devices.find((d) => d.address === 0x20)!
+    const until = async (done: (d: { transactions: number; faultNacks: number }) => boolean): Promise<{ transactions: number; faultNacks: number }> => {
+      const deadline = Date.now() + 8000
+      for (;;) {
+        const d = await device()
+        if (done(d) || Date.now() > deadline) return d
+        await new Promise((r) => setTimeout(r, 20))
+      }
+    }
+    // Always: the simulated flight controller keeps asking for the expander and never finds it.
+    await client.request(Cmd.DEV_FAULT, encodeFault(0x20, I2cFault.NO_ANSWER, 1, 1))
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x20, 1))
+    let d = await until((s) => s.faultNacks >= 3)
+    expect(d.faultNacks).toBeGreaterThanOrEqual(3)
+    expect(d.transactions).toBe(0)
+    // Half of the time: it finds it sometimes.
+    await client.request(Cmd.DEV_FAULT, encodeFault(0x20, I2cFault.NO_ANSWER, 1, 2))
+    const before = d.faultNacks
+    d = await until((s) => s.transactions >= 5 && s.faultNacks >= before + 5)
+    expect(d.transactions).toBeGreaterThanOrEqual(5)
+    expect(d.faultNacks).toBeGreaterThanOrEqual(before + 5)
+    // Never again.
+    await client.request(Cmd.DEV_FAULT, encodeFault(0x20, I2cFault.NO_ANSWER, 0, 2))
+    const silent = (await device()).faultNacks
+    const answered = (await device()).transactions
+    d = await until((s) => s.transactions >= answered + 10)
+    expect(d.transactions).toBeGreaterThanOrEqual(answered + 10)
+    expect(d.faultNacks).toBe(silent)
+    expect((await client.raw(Cmd.DEV_FAULT, encodeFault(0x20, I2cFault.NO_ANSWER, 3, 2))).status).toBe(Status.BAD_ARG)
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x20))
+  }, 30000)
 
   it('streams the bus trace', async () => {
     const info = await client.hello()

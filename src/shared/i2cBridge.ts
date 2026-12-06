@@ -21,6 +21,7 @@ export const Cmd = {
   DEV_ONLINE: 0x13,
   DEV_READ_CLEAR: 0x14,
   DEV_MEASURE: 0x15,
+  DEV_FAULT: 0x16,
   MEM_WRITE: 0x20,
   MEM_READ: 0x21,
   EVT_TRACE: 0x70
@@ -52,6 +53,9 @@ export const statusText = (status: number): string => STATUS_TEXT[status] ?? `st
 
 /** SAMPLE (firmware 0.4): a sensor without registers, every read returns its latest sample. */
 export const I2cKind = { REGMAP: 0, SSD1306: 1, PCF8574: 2, SAMPLE: 3 } as const
+/** Faults a device shows on purpose (firmware 0.5). NO_ANSWER: the address is not acknowledged. */
+export const I2cFault = { NO_ANSWER: 0 } as const
+export const MAX_FAULT_OF = 0xffff
 export const MemSpace = { MEMORY: 0, WRITE_MASK: 1 } as const
 export const DEV_FLAG_AUTO_INCREMENT = 0x01
 /** Register map: a write is a list of (register address, value) pairs. Bridge firmware 0.2 and newer. */
@@ -105,6 +109,8 @@ export interface BridgeDeviceStats {
   bytesWritten: number
   bytesRead: number
   busyNacks: number
+  /** Addresses not acknowledged because of a simulated fault. Always 0 before firmware 0.5. */
+  faultNacks: number
 }
 
 export interface BridgeStats {
@@ -289,6 +295,17 @@ export function encodeMeasure(address: number, m: MeasureRule | null): Uint8Arra
   return out
 }
 
+/** The fault happens at random, `count` times out of `of`; 0 switches it off. Firmware 0.5. */
+export function encodeFault(address: number, fault: number, count: number, of: number): Uint8Array {
+  const out = new Uint8Array(6)
+  const v = new DataView(out.buffer)
+  out[0] = address
+  out[1] = fault
+  v.setUint16(2, count, true)
+  v.setUint16(4, of, true)
+  return out
+}
+
 export function encodeSetTiming(address: number, timing: I2cTiming): Uint8Array {
   const out = new Uint8Array(25)
   out[0] = address
@@ -344,7 +361,9 @@ export function decodeStats(data: Uint8Array): BridgeStats {
   if (data.length < 22) throw new Error('GET_STATS response is too short')
   const v = view(data)
   const devices: BridgeDeviceStats[] = []
-  for (let i = 0, at = 22; i < data[21] && at + 22 <= data.length; i++, at += 22) {
+  // Newer firmware appends counters to the record of a device: 22 bytes before 0.5, 26 since.
+  const size = data[21] ? Math.max(22, Math.floor((data.length - 22) / data[21])) : 22
+  for (let i = 0, at = 22; i < data[21] && at + size <= data.length; i++, at += size) {
     devices.push({
       address: data[at],
       online: data[at + 1] !== 0,
@@ -352,7 +371,8 @@ export function decodeStats(data: Uint8Array): BridgeStats {
       transactions: v.getUint32(at + 6, true),
       bytesWritten: v.getUint32(at + 10, true),
       bytesRead: v.getUint32(at + 14, true),
-      busyNacks: v.getUint32(at + 18, true)
+      busyNacks: v.getUint32(at + 18, true),
+      faultNacks: size >= 26 ? v.getUint32(at + 22, true) : 0
     })
   }
   return {

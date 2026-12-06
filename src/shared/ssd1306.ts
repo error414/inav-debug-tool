@@ -1,4 +1,4 @@
-import { SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET } from './i2cDevices'
+import { SSD1306_MEM_SIZE, SSD1306_STATE_END, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_MAX, SSD1306_UNKNOWN_OFFSET } from './i2cDevices'
 
 export const SSD1306_WIDTH = 128
 export const SSD1306_HEIGHT = 64
@@ -30,14 +30,22 @@ export interface Ssd1306State {
   chargePump: number
   scrolling: boolean
   unknownCommands: number
+  /** The latest of them, oldest first. Null when the bridge firmware (before 0.6) does not keep them. */
+  unknownLog: number[] | null
   lastCommand: number
   commandCount: number
   dataCount: number
 }
 
 export function decodeSsd1306State(mem: Uint8Array): Ssd1306State {
-  if (mem.length < SSD1306_MEM_SIZE) throw new Error('SSD1306 memory image is too short')
+  if (mem.length < SSD1306_STATE_END) throw new Error('SSD1306 memory image is too short')
   const s = mem.subarray(SSD1306_STATE_OFFSET)
+  let unknownLog: number[] | null = null
+  if (mem.length >= SSD1306_MEM_SIZE) {
+    const kept = Math.min(s[22], SSD1306_UNKNOWN_MAX)
+    const next = mem[SSD1306_UNKNOWN_OFFSET]
+    unknownLog = Array.from({ length: kept }, (_, i) => mem[SSD1306_UNKNOWN_OFFSET + 1 + ((next - kept + i + SSD1306_UNKNOWN_MAX) % SSD1306_UNKNOWN_MAX)])
+  }
   const u32 = (at: number): number => (s[at] | (s[at + 1] << 8) | (s[at + 2] << 16) | (s[at + 3] << 24)) >>> 0
   return {
     displayOn: s[0] !== 0,
@@ -63,6 +71,7 @@ export function decodeSsd1306State(mem: Uint8Array): Ssd1306State {
     chargePump: s[20],
     scrolling: s[21] !== 0,
     unknownCommands: s[22],
+    unknownLog,
     lastCommand: s[23],
     commandCount: u32(24),
     dataCount: u32(28)

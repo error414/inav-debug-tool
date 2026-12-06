@@ -260,6 +260,19 @@ ENGINE_FN void Engine::transaction() {
         d = nullptr;
       } else d->busy = false;
     }
+    // Simulated fault: a device that would answer stays silent, at random, as often as the PC asked for.
+    if (d && d->faults.noAnswerBelow) {
+      uint32_t x = rng_ ^ (uint32_t)now;  // the moment the master chose is part of the dice
+      if (!x) x = 0x9E3779B9;
+      x ^= x << 13;
+      x ^= x >> 17;
+      x ^= x << 5;
+      rng_ = x;
+      if ((x >> 1) < d->faults.noAnswerBelow) {
+        d->faultNacks = d->faultNacks + 1;
+        d = nullptr;
+      }
+    }
     trace((uint32_t)TR_START << 24 | (d ? TR_FLAG_ACK << 16 : 0) | ab);
     trace((uint32_t)(now >> 8));
 
