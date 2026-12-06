@@ -19,6 +19,8 @@ export const Cmd = {
   DEV_REMOVE: 0x11,
   DEV_SET_TIMING: 0x12,
   DEV_ONLINE: 0x13,
+  DEV_READ_CLEAR: 0x14,
+  DEV_MEASURE: 0x15,
   MEM_WRITE: 0x20,
   MEM_READ: 0x21,
   EVT_TRACE: 0x70
@@ -48,9 +50,12 @@ const STATUS_TEXT: Record<number, string> = {
 }
 export const statusText = (status: number): string => STATUS_TEXT[status] ?? `status ${status}`
 
-export const I2cKind = { REGMAP: 0, SSD1306: 1 } as const
+/** SAMPLE (firmware 0.4): a sensor without registers, every read returns its latest sample. */
+export const I2cKind = { REGMAP: 0, SSD1306: 1, PCF8574: 2, SAMPLE: 3 } as const
 export const MemSpace = { MEMORY: 0, WRITE_MASK: 1 } as const
 export const DEV_FLAG_AUTO_INCREMENT = 0x01
+/** Register map: a write is a list of (register address, value) pairs. Bridge firmware 0.2 and newer. */
+export const DEV_FLAG_WRITE_PAIRS = 0x02
 
 /** How a simulated device behaves in time, taken from its datasheet. */
 export interface I2cTiming {
@@ -75,6 +80,7 @@ export const MAX_SDA_DELAY_NS = 100_000
 export interface BridgeInfo {
   protocol: number
   firmware: string
+  firmwareMinor: number
   /** 0 = the PC simulator of the bridge, 1 = ESP32. */
   chip: number
   cpuMhz: number
@@ -207,6 +213,7 @@ export interface DeviceAddRequest {
   kind: number
   regAddrBytes: number
   autoIncrement: boolean
+  writePairs?: boolean
   memSize: number
   timing: I2cTiming
 }
@@ -216,10 +223,69 @@ export function encodeDeviceAdd(d: DeviceAddRequest): Uint8Array {
   out[0] = d.address
   out[1] = d.kind
   out[2] = d.regAddrBytes
-  out[3] = d.autoIncrement ? DEV_FLAG_AUTO_INCREMENT : 0
+  out[3] = (d.autoIncrement ? DEV_FLAG_AUTO_INCREMENT : 0) | (d.writePairs ? DEV_FLAG_WRITE_PAIRS : 0)
   out[4] = d.memSize & 0xff
   out[5] = d.memSize >> 8
   out.set(encodeTiming(d.timing), 6)
+  return out
+}
+
+/** Reading any register in first..last clears the bits `mask` of register `target`. Firmware 0.3. */
+export interface ReadClearRule {
+  first: number
+  last: number
+  target: number
+  mask: number
+}
+
+export const MAX_READ_CLEAR_RULES = 4
+
+export function encodeReadClear(address: number, rules: ReadClearRule[]): Uint8Array {
+  const out = new Uint8Array(1 + 7 * rules.length)
+  const v = new DataView(out.buffer)
+  out[0] = address
+  rules.forEach((r, i) => {
+    v.setUint16(1 + 7 * i, r.first, true)
+    v.setUint16(3 + 7 * i, r.last, true)
+    v.setUint16(5 + 7 * i, r.target, true)
+    out[7 + 7 * i] = r.mask
+  })
+  return out
+}
+
+/**
+ * A measurement the bridge carries out on its own (firmware 0.3). It starts when a write of the master leaves
+ * (register & mask) == value in `trigger` and takes `delayUs`. Then, in one piece: `copy.length` bytes go from
+ * copy.from to copy.to (the result, kept ready by the app), the `clear` bits are cleared and the `set` bits are set,
+ * the latter only while the `setIf` bits (when given) are not all 0.
+ */
+export interface MeasureRule {
+  trigger: { register: number; mask: number; value: number }
+  delayUs: number
+  clear: { register: number; mask: number }
+  set: { register: number; mask: number }
+  setIf?: { register: number; mask: number }
+  copy?: { to: number; from: number; length: number }
+}
+
+export function encodeMeasure(address: number, m: MeasureRule | null): Uint8Array {
+  if (!m) return Uint8Array.of(address)
+  const out = new Uint8Array(23)
+  const v = new DataView(out.buffer)
+  out[0] = address
+  v.setUint16(1, m.trigger.register, true)
+  out[3] = m.trigger.mask
+  out[4] = m.trigger.value
+  v.setUint32(5, m.delayUs, true)
+  v.setUint16(9, m.clear.register, true)
+  out[11] = m.clear.mask
+  v.setUint16(12, m.set.register, true)
+  out[14] = m.set.mask
+  v.setUint16(15, m.setIf?.register ?? 0, true)
+  out[17] = m.setIf?.mask ?? 0
+  v.setUint16(18, m.copy?.to ?? 0, true)
+  v.setUint16(20, m.copy?.from ?? 0, true)
+  out[22] = m.copy?.length ?? 0
   return out
 }
 
@@ -259,6 +325,7 @@ export function decodeHello(data: Uint8Array): BridgeInfo {
   return {
     protocol: data[0],
     firmware: `${data[1]}.${data[2]}`,
+    firmwareMinor: data[1] * 256 + data[2],
     chip: data[3],
     cpuMhz: v.getUint16(4, true),
     sdaPin: data[6],

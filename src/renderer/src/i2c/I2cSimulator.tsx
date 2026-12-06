@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BRIDGE_DEFAULT_BAUD, MAX_DELAY_US, MAX_SDA_DELAY_NS, type I2cTiming } from '@shared/i2cBridge'
 import {
+  decodePcf8574,
   deviceType,
   hexAddress,
   I2C_DEVICE_TYPES,
   idleI2cStatus,
   newI2cDevice,
+  PCF8574_INPUTS,
   SSD1306_RAM_SIZE,
   validateDevices,
   type I2cDeviceConfig,
@@ -15,11 +17,15 @@ import {
   type I2cSimStatus,
   type I2cTraceRecord
 } from '@shared/i2cDevices'
+import { pressureAltitudeM } from '@shared/bmp280'
+import { airspeedMs } from '@shared/ms4525'
 import { decodeSsd1306State } from '@shared/ssd1306'
 import type { PortInfo } from '@shared/types'
 import { LeaveDialog } from '../components/LeaveDialog'
 import { Button, cx, FilterChip, Icon, IconButton, Menu, Segmented, SelectField, Snackbar, Switch, Tabs, TextField, type MenuProps } from '../components/ui'
 import { usePersistentState } from '../store/hooks'
+import { Pcf8574Port, Pcf8574StateList } from './Pcf8574View'
+import { DeviceConditions, RegisterTable } from './RegmapView'
 import { Ssd1306Display, Ssd1306StateList, type OledColour } from './Ssd1306View'
 
 interface LinkSettings {
@@ -135,6 +141,21 @@ function TraceLine({ record, first }: { record: I2cTraceRecord; first: number })
       </span>
     </div>
   )
+}
+
+/** A quantity derived from the conditions of a sensor, shown under its inputs. */
+function conditionsNote(device: I2cDeviceConfig): string | undefined {
+  const p = device.params ?? {}
+  if (device.type === 'bmp280') return `Standard atmosphere altitude at this pressure: ${pressureAltitudeM(p.pressureHpa ?? 1013.25).toFixed(0)} m`
+  if (device.type === 'ist8310') {
+    const [x, y, z] = [p.fieldX ?? 20, p.fieldY ?? 0, p.fieldZ ?? 43]
+    return `Total field ${Math.hypot(x, y, z).toFixed(1)} µT (the Earth's field is 25-65 µT) · direction in the sensor's X-Y plane ${((Math.atan2(y, x) * 180) / Math.PI).toFixed(0)}°`
+  }
+  if (device.type === 'ms4525') {
+    const speed = airspeedMs(p.pressurePa ?? 0)
+    return `Indicated airspeed ${speed.toFixed(1)} m/s (${(speed * 3.6).toFixed(0)} km/h). Flight controllers take the pressure at start-up as zero, so start at 0 Pa and raise it afterwards.`
+  }
+  return undefined
 }
 
 interface Props {
@@ -261,6 +282,11 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
     if (!res.ok) notify(`Could not write the display RAM: ${res.error ?? 'unknown error'}`)
   }
 
+  const setPcfInputs = async (id: string, inputs: number): Promise<void> => {
+    const res = await window.mspDebug.i2cWriteMemory(id, PCF8574_INPUTS, Uint8Array.of(inputs))
+    if (!res.ok) notify(`Could not set the pins: ${res.error ?? 'unknown error'}`)
+  }
+
   const portOptions = [
     ...(ports.length === 0 && !link.serialPath ? [{ value: '', label: 'No serial ports found' }] : []),
     ...(link.serialPath && !ports.some((p) => p.path === link.serialPath) ? [{ value: link.serialPath, label: `${link.serialPath} (not present)` }] : []),
@@ -273,6 +299,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
   const selectedStatus = selected ? status.devices.find((d) => d.id === selected.id) : undefined
   const selectedMemory = selected ? (memory[selected.id]?.data ?? null) : null
   const ssdState = useMemo(() => (selected?.type === 'ssd1306' && selectedMemory ? decodeSsd1306State(selectedMemory) : null), [selected?.type, selectedMemory])
+  const pcfState = useMemo(() => (selected?.type === 'pcf8574' && selectedMemory ? decodePcf8574(selectedMemory) : null), [selected?.type, selectedMemory])
   const traceStart = trace[0]?.timeUs ?? 0
 
   return (
@@ -435,6 +462,17 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                 )}
               </div>
               {selected.type === 'ssd1306' && <Ssd1306Display memory={selectedMemory} colour={look.colour} grid={look.grid} />}
+              {selectedType.params && (
+                <DeviceConditions
+                  key={selected.id}
+                  device={selected}
+                  type={selectedType}
+                  memory={selectedMemory}
+                  onParams={(params) => updateDevice({ ...selected, params })}
+                  note={conditionsNote(selected)}
+                />
+              )}
+              {selected.type === 'pcf8574' && <Pcf8574Port memory={selectedMemory} onInputs={(inputs) => void setPcfInputs(selected.id, inputs)} />}
               <div className="statusline body-small mono">
                 {selectedStatus ? (
                   <>
@@ -505,6 +543,23 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                 <div className="section">
                   <h3>Controller state</h3>
                   <Ssd1306StateList state={ssdState} />
+                </div>
+              ) : pcfState ? (
+                <div className="section">
+                  <h3>Port</h3>
+                  <Pcf8574StateList state={pcfState} />
+                </div>
+              ) : selectedType && selectedMemory && selectedType.registers.length > 0 ? (
+                <div className="section">
+                  <h3>Registers</h3>
+                  <RegisterTable type={selectedType} memory={selectedMemory} />
+                </div>
+              ) : selectedType && selectedMemory ? (
+                <div className="section">
+                  <h3>Memory in the bridge</h3>
+                  <div className="mono body-small selectable">
+                    {Array.from(selectedMemory, (b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ')}
+                  </div>
                 </div>
               ) : (
                 <div className="empty">

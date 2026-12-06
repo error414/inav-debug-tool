@@ -17,9 +17,14 @@ import {
   NO_DELAYS,
   Status,
   TraceDecoder,
+  encodeMeasure,
+  encodeReadClear,
   type BridgeFrame
 } from '@shared/i2cBridge'
-import { buildResetImage, buildWriteMask, I2C_DEVICE_TYPES, newI2cDevice, nonDefaultRuns, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
+import { buildResetImage, buildWriteMask, decodePcf8574, deviceType, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
+import { BMP280_NEXT, BMP280_REG, bmp280Behaviour, bmp280Compensate, bmp280MeasureUs, bmp280Raw, decodeBmp280 } from '@shared/bmp280'
+import { decodeIst8310, IST8310_NEXT, IST8310_REG, ist8310Behaviour, ist8310Raw } from '@shared/ist8310'
+import { airspeedMs, decodeMs4525, ms4525Behaviour, ms4525PressureRaw, ms4525TemperatureRaw } from '@shared/ms4525'
 import { decodeSsd1306State, renderSsd1306, SSD1306_HEIGHT, SSD1306_WIDTH } from '@shared/ssd1306'
 
 const ascii = (text: string): Uint8Array => Uint8Array.from(text, (c) => c.charCodeAt(0))
@@ -225,6 +230,266 @@ describe('SSD1306 picture', () => {
   })
 })
 
+describe('BMP280', () => {
+  const bmp = deviceType('bmp280')!
+  const conditions = { temperatureC: 21.5, pressureHpa: 950 }
+  /** Applies what the sensor does until it has nothing left to do. */
+  const settle = (mem: Uint8Array, params = conditions): number => {
+    for (let round = 0; round < 5; round++) {
+      const writes = bmp280Behaviour(params, mem)
+      if (!writes.length) return round
+      for (const w of writes) mem.set(w.bytes, w.offset)
+    }
+    throw new Error('the behaviour never settles')
+  }
+
+  it('compensates the example of the datasheet: 25.08 °C, 100653.27 Pa', () => {
+    const r = bmp280Compensate(519888, 415148)
+    expect(r.temperatureC).toBeCloseTo(25.08, 2)
+    expect(r.pressurePa).toBeCloseTo(100653.27, 1)
+    expect(bmp280Raw(r.temperatureC, r.pressurePa)).toEqual({ adcT: 519888, adcP: 415148 })
+  })
+
+  it('finds raw values for any temperature and pressure the sensor can measure', () => {
+    for (const [t, p] of [[-40, 30000], [0, 101325], [21.5, 95000], [85, 110000]]) {
+      const raw = bmp280Raw(t, p)
+      const back = bmp280Compensate(raw.adcT, raw.adcP)
+      expect(Math.abs(back.temperatureC - t)).toBeLessThan(0.005)
+      expect(Math.abs(back.pressurePa - p)).toBeLessThan(0.5)
+    }
+  })
+
+  it('starts like the real part: chip id, calibration, sleep mode, nothing measured', () => {
+    const mem = buildResetImage(bmp)
+    expect(mem[BMP280_REG.ID]).toBe(0x58)
+    // dig_T1 = 27504 and dig_P9 = 6000, little-endian
+    expect([mem[0x88], mem[0x89], mem[0x9e], mem[0x9f]]).toEqual([0x70, 0x6b, 0x70, 0x17])
+    expect(decodeBmp280(mem)).toMatchObject({ mode: 0, adcT: 0x80000, adcP: 0x80000 })
+    // The only thing to do is to get the result of a first forced measurement ready for the bridge.
+    expect(bmp280Behaviour(conditions, mem).map((w) => w.offset)).toEqual([BMP280_NEXT])
+    expect(settle(mem)).toBe(1)
+    expect(decodeBmp280(mem)).toMatchObject({ mode: 0, adcT: 0x80000, adcP: 0x80000 })
+    const mask = buildWriteMask(bmp)
+    expect([mask[BMP280_REG.ID], mask[BMP280_REG.RESET], mask[BMP280_REG.CTRL_MEAS], mask[BMP280_REG.CONFIG], mask[BMP280_REG.PRESS_MSB], mask[0x88]]).toEqual([0, 0xff, 0xff, 0xfd, 0, 0])
+  })
+
+  /** The raw values waiting at BMP280_NEXT, decoded like the data registers. */
+  const next = (mem: Uint8Array): { adcT: number; adcP: number } => {
+    const copy = mem.slice()
+    copy.copyWithin(BMP280_REG.PRESS_MSB, BMP280_NEXT, BMP280_NEXT + 6)
+    return decodeBmp280(copy)
+  }
+
+  it('leaves forced mode 01 to the bridge and keeps its result ready', () => {
+    expect(bmp.measure).toEqual({
+      trigger: { register: 0xf4, mask: 0x03, value: 0x01 },
+      delayUs: 5500,
+      clear: { register: 0xf4, mask: 0x03 },
+      set: { register: 0xf3, mask: 0x00 },
+      copy: { to: 0xf7, from: 0x100, length: 6 }
+    })
+    const mem = buildResetImage(bmp)
+    // Nothing configured yet: the first measurement must still come out right, so both channels are prepared.
+    settle(mem)
+    let value = bmp280Compensate(next(mem).adcT, next(mem).adcP)
+    expect(value.temperatureC).toBeCloseTo(21.5, 2)
+    expect(value.pressurePa / 100).toBeCloseTo(950, 2)
+    // The measurement is running: the app keeps its hands off the mode and the data registers.
+    mem[BMP280_REG.CTRL_MEAS] = 0x25 // osrs_t x1, osrs_p x1, forced
+    expect(settle(mem)).toBe(1)
+    expect(decodeBmp280(mem)).toMatchObject({ mode: 1, adcT: 0x80000, adcP: 0x80000 })
+    // The prepared result now has the 16 bits of x1 oversampling and follows the conditions.
+    expect([next(mem).adcT & 0xf, next(mem).adcP & 0xf]).toEqual([0, 0])
+    settle(mem, { temperatureC: 60, pressureHpa: 500 })
+    value = bmp280Compensate(next(mem).adcT, next(mem).adcP)
+    expect(value.temperatureC).toBeCloseTo(60, 1)
+    // What the bridge does at the end of the measurement: result in, mode to sleep.
+    mem.copyWithin(BMP280_REG.PRESS_MSB, BMP280_NEXT, BMP280_NEXT + 6)
+    mem[BMP280_REG.CTRL_MEAS] &= 0xfc
+    // Asleep the data registers keep the last measurement, whatever happens outside.
+    const data = Array.from(mem.subarray(0xf7, 0xfd))
+    settle(mem, { temperatureC: -10, pressureHpa: 1000 })
+    expect(Array.from(mem.subarray(0xf7, 0xfd))).toEqual(data)
+    expect(bmp280Compensate(next(mem).adcT, next(mem).adcP).temperatureC).toBeCloseTo(-10, 1)
+  })
+
+  it('marks a channel that was skipped in a forced measurement', () => {
+    const mem = buildResetImage(bmp)
+    settle(mem)
+    // Temperature only: the bridge has moved both prepared values in, the pressure is taken back.
+    mem[BMP280_REG.CTRL_MEAS] = 0x20
+    mem.copyWithin(BMP280_REG.PRESS_MSB, BMP280_NEXT, BMP280_NEXT + 6)
+    expect(settle(mem)).toBe(1)
+    const s = decodeBmp280(mem)
+    expect(s.adcP).toBe(0x80000)
+    expect(bmp280Compensate(s.adcT, 0).temperatureC).toBeCloseTo(21.5, 2)
+  })
+
+  it('takes longer with more oversampling: typical times of the datasheet', () => {
+    const mem = buildResetImage(bmp)
+    expect(bmp280MeasureUs(mem)).toBe(5500)
+    mem[BMP280_REG.CTRL_MEAS] = 0x25 // x1, x1
+    expect(bmp280MeasureUs(mem)).toBe(5500)
+    mem[BMP280_REG.CTRL_MEAS] = 0x2c // t x1, p x4: standard resolution
+    expect(bmp280MeasureUs(mem)).toBe(11500)
+    mem[BMP280_REG.CTRL_MEAS] = 0x54 // t x2, p x16: ultra high resolution
+    expect(bmp280MeasureUs(mem)).toBe(37500)
+  })
+
+  it('takes one measurement itself in forced mode 10 and goes back to sleep', () => {
+    const mem = buildResetImage(bmp)
+    mem[BMP280_REG.CTRL_MEAS] = 0xb6 // osrs_t x16, osrs_p x16, forced (the other code for it)
+    expect(settle(mem)).toBe(1)
+    const s = decodeBmp280(mem)
+    expect(s).toMatchObject({ mode: 0, osrsT: 5, osrsP: 5 })
+    const value = bmp280Compensate(s.adcT, s.adcP)
+    expect(value.temperatureC).toBeCloseTo(21.5, 2)
+    expect(value.pressurePa / 100).toBeCloseTo(950, 2)
+  })
+
+  it('follows the conditions in normal mode, with the resolution the oversampling gives', () => {
+    const mem = buildResetImage(bmp)
+    mem[BMP280_REG.CTRL_MEAS] = 0x27 // osrs_t x1, osrs_p x1, normal: 16-bit results
+    settle(mem)
+    let s = decodeBmp280(mem)
+    expect(s.mode).toBe(3)
+    expect([s.adcT & 0xf, s.adcP & 0xf]).toEqual([0, 0])
+    expect(bmp280Compensate(s.adcT, s.adcP).temperatureC).toBeCloseTo(21.5, 1)
+    expect(settle(mem, { temperatureC: 60, pressureHpa: 500 })).toBe(1)
+    s = decodeBmp280(mem)
+    expect(bmp280Compensate(s.adcT, s.adcP).pressurePa / 100).toBeCloseTo(500, 0)
+    // The IIR filter brings the full 20 bits; a skipped channel reads 0x80000.
+    mem[BMP280_REG.CONFIG] = 0x10
+    settle(mem)
+    expect(decodeBmp280(mem).adcT & 0xf).not.toBe(0)
+    mem[BMP280_REG.CTRL_MEAS] = 0x23 // pressure skipped
+    settle(mem)
+    expect(decodeBmp280(mem)).toMatchObject({ adcP: 0x80000, osrsP: 0 })
+  })
+
+  it('returns to power-on values after the soft reset command', () => {
+    const mem = buildResetImage(bmp)
+    mem[BMP280_REG.CTRL_MEAS] = 0x57
+    mem[BMP280_REG.CONFIG] = 0x10
+    settle(mem)
+    mem[BMP280_REG.RESET] = 0xb6
+    settle(mem)
+    const fresh = buildResetImage(bmp)
+    settle(fresh)
+    expect(Array.from(mem)).toEqual(Array.from(fresh))
+    // Anything else written to the reset register does nothing.
+    mem[BMP280_REG.RESET] = 0x55
+    expect(bmp280Behaviour(conditions, mem)).toEqual([])
+  })
+})
+
+describe('IST8310', () => {
+  const ist = deviceType('ist8310')!
+  const field = { fieldX: 20.1, fieldY: -12, fieldZ: 43.2 }
+  const settle = (mem: Uint8Array, params = field): number => {
+    for (let round = 0; round < 5; round++) {
+      const writes = ist8310Behaviour(params, mem)
+      if (!writes.length) return round
+      for (const w of writes) mem.set(w.bytes, w.offset)
+    }
+    throw new Error('the behaviour never settles')
+  }
+  const next = (mem: Uint8Array): number[] => Array.from(mem.subarray(IST8310_NEXT, IST8310_NEXT + 6))
+
+  it('scales 0.3 µT per LSB and stops at the measuring range', () => {
+    expect([ist8310Raw(0.3, 1600), ist8310Raw(-30, 1600), ist8310Raw(5000, 1600), ist8310Raw(-5000, 2500)]).toEqual([1, -100, 5333, -8333])
+  })
+
+  it('starts in stand-by with its id, on the address of floating address pins', () => {
+    const mem = buildResetImage(ist)
+    expect(mem[IST8310_REG.WAI]).toBe(0x10)
+    expect(decodeIst8310(mem)).toEqual({ x: 0, y: 0, z: 0, mode: 0, dataReady: false, selfTest: false })
+    // Defaults of the datasheet: DREN and DRP set, average by 4, pulse duration 0.
+    expect([mem[IST8310_REG.CNTL2], mem[IST8310_REG.AVGCNTL], mem[IST8310_REG.PDCNTL], mem[IST8310_REG.STR]]).toEqual([0x0c, 0x12, 0x00, 0x00])
+    expect(newI2cDevice(ist, []).address).toBe(0x0e)
+    expect(ist.timing.powerOnUs).toBe(50000)
+    const mask = buildWriteMask(ist)
+    expect([mask[IST8310_REG.WAI], mask[IST8310_REG.DATA], mask[IST8310_REG.CNTL1], mask[IST8310_REG.AVGCNTL], mask[IST8310_NEXT]]).toEqual([0, 0, 0xff, 0xff, 0])
+  })
+
+  it('leaves timing to the bridge: 5 ms per measurement, data-ready cleared by reading data or STAT2', () => {
+    expect(ist.measure).toEqual({
+      trigger: { register: 0x0a, mask: 0x0f, value: 1 },
+      delayUs: 5000,
+      clear: { register: 0x0a, mask: 0x0f },
+      set: { register: 0x02, mask: 0x01 },
+      setIf: { register: 0x0b, mask: 0x08 },
+      copy: { to: 0x03, from: 0x100, length: 6 }
+    })
+    expect(ist.readClear).toEqual([{ first: 0x03, last: 0x09, target: 0x02, mask: 0x03 }])
+    expect(Array.from(encodeReadClear(0x0e, ist.readClear!))).toEqual([0x0e, 0x03, 0, 0x09, 0, 0x02, 0, 0x03])
+    expect(Array.from(encodeMeasure(0x0e, ist.measure!))).toEqual([0x0e, 0x0a, 0, 0x0f, 0x01, 0x88, 0x13, 0, 0, 0x0a, 0, 0x0f, 0x02, 0, 0x01, 0x0b, 0, 0x08, 0x03, 0, 0x00, 0x01, 6])
+    expect(Array.from(encodeMeasure(0x0e, null))).toEqual([0x0e])
+  })
+
+  it('keeps the result of the next measurement ready and touches nothing else', () => {
+    const mem = buildResetImage(ist)
+    expect(settle(mem)).toBe(1)
+    // low byte first, two's complement
+    expect(next(mem)).toEqual([67, 0, 0xd8, 0xff, 144, 0])
+    // A measurement in progress, data ready or not: all of that is the bridge's business.
+    mem[IST8310_REG.CNTL1] = 0x01
+    mem[IST8310_REG.STAT1] = 0x01
+    expect(settle(mem)).toBe(0)
+    expect(decodeIst8310(mem)).toMatchObject({ x: 0, mode: 1, dataReady: true })
+    expect(settle(mem, { fieldX: 0, fieldY: 30, fieldZ: -3000 })).toBe(1)
+    expect(next(mem)).toEqual([0, 0, 100, 0, 0x73, 0xdf])
+  })
+
+  it('inverts the polarity in self test and restores power-on values on soft reset', () => {
+    const mem = buildResetImage(ist)
+    settle(mem)
+    mem[IST8310_REG.STR] = 0x40
+    settle(mem)
+    expect(next(mem)).toEqual([0xbd, 0xff, 40, 0, 0x70, 0xff])
+    mem[IST8310_REG.AVGCNTL] = 0x24
+    mem.set([0x01, 5, 0, 6, 0, 7, 0], IST8310_REG.STAT1)
+    mem[IST8310_REG.CNTL2] |= 0x01
+    settle(mem)
+    const fresh = buildResetImage(ist)
+    settle(fresh)
+    expect(Array.from(mem)).toEqual(Array.from(fresh))
+  })
+})
+
+describe('MS4525DO', () => {
+  const ms = deviceType('ms4525')!
+
+  it('scales pressure over 10-90 % of 14 bits and temperature over 11 bits', () => {
+    // No flow: the middle of the range. Full scale either way: 10 % and 90 %.
+    expect([ms4525PressureRaw(0), ms4525PressureRaw(6894.757), ms4525PressureRaw(-6894.757), ms4525PressureRaw(1e6)]).toEqual([8192, 1638, 14745, 0])
+    expect([ms4525TemperatureRaw(-50), ms4525TemperatureRaw(25), ms4525TemperatureRaw(150)]).toEqual([0, 768, 2047])
+  })
+
+  it('packs a sample the way the sensor sends it, behind the settings of the bridge', () => {
+    const mem = buildResetImage(ms)
+    const writes = ms4525Behaviour({ pressurePa: 612.5, temperatureC: 21 }, mem)
+    // stale mask 0x80, a new sample every 500 us, then status 00 + pressure, temperature in the top 11 bits
+    const raw = ms4525PressureRaw(612.5)
+    const t = ms4525TemperatureRaw(21)
+    expect(writes).toEqual([{ offset: 0, bytes: [0x80, 0, 0xf4, 0x01, raw >> 8, raw & 0xff, t >> 3, (t & 7) << 5] }])
+    mem.set(writes[0].bytes, 0)
+    expect(ms4525Behaviour({ pressurePa: 612.5, temperatureC: 21 }, mem)).toEqual([])
+    const s = decodeMs4525(mem)
+    expect(s).toMatchObject({ status: 0, pressureRaw: raw, temperatureRaw: t })
+    // 612.5 Pa is the dynamic pressure of 31.6 m/s; one count is about 1 Pa.
+    expect(Math.abs(s.pressurePa - 612.5)).toBeLessThan(1.1)
+    expect(s.temperatureC).toBeCloseTo(21, 0)
+    expect(airspeedMs(612.5)).toBeCloseTo(31.62, 2)
+    expect(airspeedMs(-20)).toBe(0)
+  })
+
+  it('is a sample device on the address of the common part', () => {
+    expect(ms).toMatchObject({ kind: I2cKind.SAMPLE, memSize: 8, regAddrBytes: 0 })
+    expect(newI2cDevice(ms, []).address).toBe(0x28)
+  })
+})
+
 // ---------------------------------------------------------------------------------------------------------------
 // The app's client against the real firmware code, built for the PC with a simulated bus and flight controller:
 //   cd firmware && pio run -e sim
@@ -249,7 +514,7 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
 
   it('answers HELLO', async () => {
     const info = await client.hello(2000)
-    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096 })
+    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.4' })
     expect(info.kinds).toBeGreaterThan(I2cKind.SSD1306)
   })
 
@@ -312,6 +577,124 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     await expect(client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x51))).rejects.toThrow(/no such device/)
   })
 
+  it('simulates a PCF8574: the flight controller sets the port, the app pulls pins low', async () => {
+    const pcf = deviceType('pcf8574')!
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x20, kind: pcf.kind, regAddrBytes: 0, autoIncrement: false, memSize: pcf.memSize, timing: pcf.timing }))
+    expect(decodePcf8574((await client.readMemory(0x20, 0, pcf.memSize))!.data)).toEqual({ latch: 0xff, inputs: 0xff, pins: 0xff })
+    await client.writeMemory(0x20, PCF8574_INPUTS, Uint8Array.of(0xbf), 64)
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x20, 1))
+    // The simulated flight controller runs a light across the outputs: exactly one pin driven low at a time,
+    // then it releases all pins and reads the port.
+    const latches = new Set<number>()
+    const deadline = Date.now() + 8000
+    let stats = await client.stats()
+    while ((latches.size < 9 || stats.devices.find((d) => d.address === 0x20)!.bytesRead < 1) && Date.now() < deadline) {
+      const state = decodePcf8574((await client.readMemory(0x20, 0, pcf.memSize))!.data)
+      expect(state.inputs).toBe(0xbf)
+      expect(state.pins).toBe(state.latch & 0xbf)
+      latches.add(state.latch)
+      stats = await client.stats()
+    }
+    expect([...latches].sort((a, b) => a - b)).toEqual([0x7f, 0xbf, 0xdf, 0xef, 0xf7, 0xfb, 0xfd, 0xfe, 0xff])
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x20))
+  }, 15000)
+
+  it('simulates a BMP280: the bridge times the forced measurement', async () => {
+    const bmp = deviceType('bmp280')!
+    const info = await client.hello()
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x76, kind: bmp.kind, regAddrBytes: 1, autoIncrement: true, writePairs: true, memSize: bmp.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(bmp), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x76, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(bmp)
+    for (const run of nonDefaultRuns(image, 0x00, info.maxAtomicWrite)) await client.writeMemory(0x76, run.offset, run.bytes, info.maxAtomicWrite)
+    await client.request(Cmd.DEV_MEASURE, encodeMeasure(0x76, bmp.measure!))
+    for (const w of bmp280Behaviour({ temperatureC: 30, pressureHpa: 900 }, image)) await client.writeMemory(0x76, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x76, 1))
+    // The simulated flight controller writes 0x25 to ctrl_meas (x1 oversampling, forced) ten times a second.
+    // Nobody on this side touches the registers: the result and the return to sleep are the bridge's work.
+    const measured = async (temperatureC: number): Promise<Uint8Array> => {
+      const deadline = Date.now() + 8000
+      for (;;) {
+        const mem = (await client.readMemory(0x76, 0, bmp.memSize))!.data
+        const s = decodeBmp280(mem)
+        if (s.adcT !== 0x80000 && Math.abs(bmp280Compensate(s.adcT, s.adcP).temperatureC - temperatureC) < 0.1 && s.mode === 0) return mem
+        if (Date.now() > deadline) throw new Error(`no measurement of ${temperatureC} °C: mode ${s.mode}, raw ${s.adcT}`)
+      }
+    }
+    let mem = await measured(30)
+    let s = decodeBmp280(mem)
+    expect(s).toMatchObject({ osrsT: 1, osrsP: 1 })
+    expect(bmp280Compensate(s.adcT, s.adcP).pressurePa / 100).toBeCloseTo(900, 0)
+    // New conditions, set the way the app does it; the next measurement returns them, now with 16-bit resolution.
+    for (const w of bmp280Behaviour({ temperatureC: 12, pressureHpa: 1000 }, mem)) await client.writeMemory(0x76, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    mem = await measured(12)
+    s = decodeBmp280(mem)
+    expect([s.adcT & 0xf, s.adcP & 0xf]).toEqual([0, 0])
+    expect(bmp280Compensate(s.adcT, s.adcP).pressurePa / 100).toBeCloseTo(1000, 0)
+    expect(bmp280MeasureUs(mem)).toBe(5500)
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x76))
+  }, 20000)
+
+  it('simulates an IST8310: the bridge times the measurement and clears data-ready on read', async () => {
+    const ist = deviceType('ist8310')!
+    const info = await client.hello()
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x0e, kind: ist.kind, regAddrBytes: 1, autoIncrement: true, memSize: ist.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(ist), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x0e, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(ist)
+    for (const run of nonDefaultRuns(image, 0x00, info.maxAtomicWrite)) await client.writeMemory(0x0e, run.offset, run.bytes, info.maxAtomicWrite)
+    await client.request(Cmd.DEV_READ_CLEAR, encodeReadClear(0x0e, ist.readClear!))
+    await client.request(Cmd.DEV_MEASURE, encodeMeasure(0x0e, ist.measure!))
+    for (const w of ist8310Behaviour({ fieldX: 15, fieldY: -30, fieldZ: 45 }, image)) await client.writeMemory(0x0e, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x0e, 1))
+    // The simulated flight controller starts a measurement, waits 20 ms and reads the data if the status says they
+    // are ready. Nobody on this side touches the registers: every state seen here was made by the bridge.
+    const seen = { measured: false, readyWithData: false, clearedByRead: false }
+    const deadline = Date.now() + 8000
+    while (!(seen.readyWithData && seen.clearedByRead) && Date.now() < deadline) {
+      const s = decodeIst8310((await client.readMemory(0x0e, 0, ist.memSize))!.data)
+      // Data and status change in one piece: never a ready bit without the data, never half of them.
+      if (s.x !== 0 || s.y !== 0 || s.z !== 0) {
+        expect(s).toMatchObject({ x: 50, y: -100, z: 150 })
+        seen.measured = true
+      }
+      if (s.dataReady) {
+        expect(s).toMatchObject({ x: 50, y: -100, z: 150, mode: 0 })
+        seen.readyWithData = true
+      } else if (seen.measured && s.mode === 0) seen.clearedByRead = true
+    }
+    expect(seen).toEqual({ measured: true, readyWithData: true, clearedByRead: true })
+    // It only reads the six data bytes when the ready bit was set.
+    const stats = (await client.stats()).devices.find((d) => d.address === 0x0e)!
+    expect(stats.bytesRead).toBeGreaterThanOrEqual(2 + 6)
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x0e))
+  }, 15000)
+
+  it('simulates an MS4525DO: fresh sample first, stale when read again at once', async () => {
+    const ms = deviceType('ms4525')!
+    const info = await client.hello()
+    expect(info.kinds).toBeGreaterThan(I2cKind.SAMPLE)
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x28, kind: ms.kind, regAddrBytes: 0, autoIncrement: false, memSize: ms.memSize, timing: NO_DELAYS }))
+    for (const w of ms4525Behaviour({ pressurePa: 300, temperatureC: 18 }, buildResetImage(ms))) await client.writeMemory(0x28, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    const decoder = new TraceDecoder(info.ticksPerUs)
+    const records: ReturnType<TraceDecoder['feed']> = []
+    client.onEvent = (frame) => {
+      if (frame.cmd === Cmd.EVT_TRACE) records.push(...decoder.feed(frame.payload).filter((r) => r.address === 0x28))
+    }
+    await client.request(Cmd.TRACE, Uint8Array.of(1))
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x28, 1))
+    // The simulated flight controller reads the four bytes twice in a row, ten times a second.
+    const deadline = Date.now() + 8000
+    while (records.filter((r) => r.acked && r.bytes.length === 4).length < 4 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    await client.request(Cmd.TRACE, Uint8Array.of(0))
+    client.onEvent = () => undefined
+    const reads = records.filter((r) => r.acked && r.bytes.length === 4)
+    expect(reads.length).toBeGreaterThanOrEqual(4)
+    const sample = Array.from((await client.readMemory(0x28, 0, ms.memSize))!.data.subarray(4))
+    // Same sample every time, with or without the stale status; and both do occur.
+    for (const r of reads) expect([r.bytes[0] & 0x3f, ...r.bytes.slice(1)]).toEqual(sample)
+    expect(new Set(reads.map((r) => r.bytes[0] >> 6))).toEqual(new Set([0, 2]))
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x28))
+  }, 15000)
+
   it('streams the bus trace', async () => {
     const info = await client.hello()
     const decoder = new TraceDecoder(info.ticksPerUs)
@@ -324,11 +707,17 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     while (records.length < 40 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
     await client.request(Cmd.TRACE, Uint8Array.of(0))
     expect(records.length).toBeGreaterThanOrEqual(40)
-    // Everything the simulated flight controller sends goes to the display: commands one by one, pixels a page at a time.
-    for (const r of records) expect(r).toMatchObject({ address: 0x3c, read: false, acked: true, end: 'stop' })
-    const sizes = new Set(records.map((r) => r.bytes.length))
+    // The simulated flight controller also looks for an I/O expander at 0x20, a barometer at 0x76, a compass at
+    // 0x0E and an airspeed sensor at 0x28; nobody is there, and the trace shows it.
+    const probes = records.filter((r) => [0x20, 0x76, 0x0e, 0x28].includes(r.address))
+    expect(probes.length).toBeGreaterThan(0)
+    for (const r of probes) expect(r).toMatchObject({ read: r.address === 0x28, acked: false, bytes: [] })
+    // Everything else goes to the display: commands one by one, pixels a page at a time.
+    const display = records.filter((r) => r.address === 0x3c)
+    for (const r of display) expect(r).toMatchObject({ address: 0x3c, read: false, acked: true, end: 'stop' })
+    const sizes = new Set(display.map((r) => r.bytes.length))
     expect([...sizes].sort((a, b) => a - b)).toEqual([2, 129])
-    expect(records.find((r) => r.bytes.length === 129)!.bytes[0]).toBe(0x40)
+    expect(display.find((r) => r.bytes.length === 129)!.bytes[0]).toBe(0x40)
     for (let i = 1; i < records.length; i++) expect(records[i].timeUs).toBeGreaterThan(records[i - 1].timeUs)
   }, 10000)
 })

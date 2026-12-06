@@ -1,7 +1,8 @@
-import { BRIDGE_PROTOCOL_VERSION, BridgeClient, Cmd, encodeDeviceAdd, encodeFrame, encodeSetTiming, I2cKind, MemSpace, TraceDecoder, type BridgeInfo, type BridgeStats, type I2cTraceRecord } from '@shared/i2cBridge'
+import { BRIDGE_PROTOCOL_VERSION, BridgeClient, Cmd, encodeDeviceAdd, encodeFrame, encodeMeasure, encodeReadClear, encodeSetTiming, I2cKind, MemSpace, TraceDecoder, type BridgeInfo, type BridgeStats, type I2cTraceRecord } from '@shared/i2cBridge'
 import {
   buildResetImage,
   buildWriteMask,
+  deviceParams,
   deviceType,
   idleI2cStatus,
   nonDefaultRuns,
@@ -38,6 +39,8 @@ export class I2cSimulator {
   /** What the bridge has been told. */
   private applied = new Map<string, I2cDeviceConfig>()
   private lastSeq = new Map<number, number>()
+  /** Measurement time the bridge currently has, per address, for devices where it follows the registers. */
+  private measureUs = new Map<number, number>()
   private snapshots = new Map<string, I2cMemorySnapshot>()
 
   private running = false
@@ -264,6 +267,8 @@ export class I2cSimulator {
       } else {
         if (JSON.stringify(old.timing) !== JSON.stringify(d.timing)) await client.request(Cmd.DEV_SET_TIMING, encodeSetTiming(d.address, d.timing))
         if (old.online !== d.online) await client.request(Cmd.DEV_ONLINE, Uint8Array.of(d.address, d.online ? 1 : 0))
+        // New conditions: look at the device memory again, its behaviour may have something to do.
+        if (JSON.stringify(old.params) !== JSON.stringify(d.params)) this.lastSeq.delete(d.address)
       }
       this.applied.set(d.id, structuredClone(d))
     }
@@ -275,11 +280,22 @@ export class I2cSimulator {
     if (!type || !bridge) throw new Error(`Unknown device type ${d.type}`)
     if (type.kind >= bridge.kinds) throw new Error(`The bridge firmware is too old to simulate ${type.name}`)
     if (type.memSize > bridge.maxMemory) throw new Error(`${type.name} needs more memory than the bridge offers`)
-    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: d.address, kind: type.kind, regAddrBytes: type.regAddrBytes, autoIncrement: type.autoIncrement, memSize: type.memSize, timing: d.timing }))
+    if (type.writePairs && bridge.firmwareMinor < 2) throw new Error(`${type.name} needs bridge firmware 0.2 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
+    if ((type.readClear || type.measure) && bridge.firmwareMinor < 3) throw new Error(`${type.name} needs bridge firmware 0.3 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: d.address, kind: type.kind, regAddrBytes: type.regAddrBytes, autoIncrement: type.autoIncrement, writePairs: type.writePairs, memSize: type.memSize, timing: d.timing }))
     // The device is still off the bus: describe which registers the master may write and what they hold after reset.
     if (type.kind === I2cKind.REGMAP) {
       for (const run of nonDefaultRuns(buildWriteMask(type), 0xff, bridge.maxAtomicWrite)) await client.writeMemory(d.address, run.offset, run.bytes, bridge.maxAtomicWrite, MemSpace.WRITE_MASK)
       for (const run of nonDefaultRuns(buildResetImage(type), 0x00, bridge.maxAtomicWrite)) await client.writeMemory(d.address, run.offset, run.bytes, bridge.maxAtomicWrite)
+    }
+    if (type.readClear) await client.request(Cmd.DEV_READ_CLEAR, encodeReadClear(d.address, type.readClear))
+    if (type.measure) {
+      await client.request(Cmd.DEV_MEASURE, encodeMeasure(d.address, type.measure))
+      this.measureUs.set(d.address, type.measure.delayUs)
+    }
+    // What the device itself would have ready at power-on, so the first transaction already finds it.
+    if (type.behaviour) {
+      for (const w of type.behaviour(deviceParams(type, d), buildResetImage(type))) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), bridge.maxAtomicWrite)
     }
     if (d.online) await client.request(Cmd.DEV_ONLINE, Uint8Array.of(d.address, 1))
   }
@@ -311,6 +327,21 @@ export class I2cSimulator {
         const snapshot: I2cMemorySnapshot = { id: config.id, address: d.address, seq: mem.seq, data: mem.data }
         this.snapshots.set(config.id, snapshot)
         this.events.memory(snapshot)
+        // The device reacts to what the master wrote (or to new conditions). Its writes change the memory again,
+        // so the next round comes back here until the behaviour has nothing left to do.
+        if (type.behaviour && this.bridge) {
+          for (const w of type.behaviour(deviceParams(type, config), mem.data)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), this.bridge.maxAtomicWrite)
+          if (gen !== this.generation || client !== this.client) return
+        }
+        // The master changed what decides how long a measurement takes (oversampling): tell the bridge.
+        if (type.measure && type.measureDelayUs) {
+          const delayUs = type.measureDelayUs(mem.data)
+          if (delayUs !== this.measureUs.get(d.address)) {
+            await client.request(Cmd.DEV_MEASURE, encodeMeasure(d.address, { ...type.measure, delayUs }))
+            if (gen !== this.generation || client !== this.client) return
+            this.measureUs.set(d.address, delayUs)
+          }
+        }
       }
       if (this.error && this.ready) this.error = null
       this.events.status(this.status())

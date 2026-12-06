@@ -9,7 +9,7 @@ namespace bridge {
 
 constexpr uint8_t PROTOCOL_VERSION = 1;
 constexpr uint8_t FW_MAJOR = 0;
-constexpr uint8_t FW_MINOR = 1;
+constexpr uint8_t FW_MINOR = 4;
 
 constexpr uint8_t SYNC1 = 0xA5;
 constexpr uint8_t SYNC2 = 0x5A;
@@ -24,6 +24,8 @@ enum Cmd : uint8_t {
   CMD_DEV_REMOVE = 0x11,
   CMD_DEV_SET_TIMING = 0x12,
   CMD_DEV_ONLINE = 0x13,
+  CMD_DEV_READ_CLEAR = 0x14,
+  CMD_DEV_MEASURE = 0x15,
   CMD_MEM_WRITE = 0x20,
   CMD_MEM_READ = 0x21,
   EVT_TRACE = 0x70,

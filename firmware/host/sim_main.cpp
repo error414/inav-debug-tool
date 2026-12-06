@@ -2,7 +2,8 @@
 // a pretend flight controller on it. Talks the UART protocol on stdin / stdout, so the app can be developed
 // and tested without an ESP32 (see tcp-bridge.mjs for a way to reach it over TCP).
 //
-// The pretend flight controller looks for an SSD1306 at 0x3C / 0x3D, initialises it and keeps drawing.
+// The pretend flight controller looks for an SSD1306 at 0x3C / 0x3D, initialises it and keeps drawing;
+// it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, an IST8310 at 0x0E and an MS4525DO at 0x28 when they are there.
 //   sim [--no-fc]
 #include <chrono>
 #include <cstdio>
@@ -96,6 +97,31 @@ static void flightController() {
         data[0] = 0x40;
         std::memcpy(data.data() + 1, fb + page * 128, 128);
         ok = ok && bus.write(addr, data).ok;
+      }
+      // An I/O expander, if there is one: a running light on the outputs, then all pins released and read back.
+      const uint32_t step = frame % 9;
+      if (bus.write(0x20, {(uint8_t)(step < 8 ? ~(1u << step) : 0xFF)}).ok && step == 8) bus.read(0x20, {}, 1);
+      // A barometer, if there is one: forced measurement with x1 oversampling, results read on the next round.
+      if (bus.read(0x76, {0xD0}, 1).ok) {
+        bus.read(0x76, {0xF7}, 6);
+        bus.write(0x76, {0xF4, 0x25});
+      }
+      // A compass, if there is one: single measurement, wait, read the result when it is ready.
+      if (bus.read(0x0E, {0x00}, 1).ok) {
+        bus.write(0x0E, {0x0A, 0x01});
+        std::this_thread::sleep_for(20ms);
+        const sim::Result st = bus.read(0x0E, {0x02}, 1);
+        if (st.ok && (st.data[0] & 1)) bus.read(0x0E, {0x03}, 6);
+      }
+      // An airspeed sensor, if there is one: pressure and temperature read twice in a row, for the driver to compare.
+      {
+        sim::Segment rd;
+        rd.addr = 0x28;
+        rd.read = true;
+        rd.readLen = 4;
+        sim::Transfer twice;
+        twice.segments = {rd, rd};
+        bus.transfer(twice);
       }
       frame++;
       std::this_thread::sleep_for(100ms);

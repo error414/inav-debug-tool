@@ -1175,3 +1175,66 @@ body {
 .trace-line .trace-r { color: var(--app-color-success); }
 .trace-line.nack { opacity: 0.6; }
 .trace-empty { padding: 24px 0; text-align: center; font-family: var(--font); }
+
+.port-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+  padding: 16px 24px 24px;
+}
+.port { display: grid; grid-template-columns: repeat(8, minmax(0, 84px)); justify-content: center; gap: 8px; width: 100%; }
+.port-pin {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 2px;
+  text-align: center;
+  border-radius: var(--shape-md);
+  background: var(--md-sys-color-surface-container-highest);
+}
+.port-pin.idle { opacity: 0.5; }
+.port-level {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  font: 500 18px/1 var(--mono);
+}
+.port-level.high { background: var(--app-color-success); color: var(--app-color-on-success); }
+.port-level.low { background: var(--md-sys-color-surface-container-lowest); color: var(--md-sys-color-on-surface-variant); box-shadow: inset 0 0 0 2px var(--md-sys-color-outline-variant); }
+
+.sensor-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 24px;
+}
+.sensor-card {
+  width: min(100%, 640px);
+  padding: 20px;
+  border-radius: var(--shape-md);
+  background: var(--md-sys-color-surface-container-highest);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.sensor-card .field { --field-bg: var(--md-sys-color-surface-container-highest); width: 100%; }
+.sensor-stage > .notice { width: min(100%, 640px); }
+.sensor-inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 20px; }
+.sensor-input { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.sensor-input input[type='range'] { width: 100%; accent-color: var(--md-sys-color-primary); }
+.regs { width: 100%; border-collapse: collapse; }
+.regs th { text-align: left; font-weight: 500; color: var(--md-sys-color-on-surface-variant); padding: 4px 8px 4px 0; }
+.regs td { padding: 4px 8px 4px 0; vertical-align: top; border-top: 1px solid var(--md-sys-color-outline-variant); overflow-wrap: anywhere; }

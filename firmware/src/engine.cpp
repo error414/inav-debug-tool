@@ -36,6 +36,35 @@ ENGINE_INLINE void Engine::trace(uint32_t entry) {
   head_.store(n, std::memory_order_release);
 }
 
+ENGINE_INLINE void Engine::measureDrop(Device* d) {
+  d->measPending = false;
+  for (uint32_t i = 0; i < MAX_MEASURING; i++)
+    if (measuring_[i] == d) {
+      measuring_[i] = nullptr;
+      measuringCount_--;
+    }
+}
+
+ENGINE_INLINE void Engine::measureStart(Device* d) {
+  d->measAt = time64() + d->measure.delay;
+  if (d->measPending) return;  // started again while running: only the end moves
+  d->measPending = true;
+  for (uint32_t i = 0; i < MAX_MEASURING; i++)
+    if (!measuring_[i]) {
+      measuring_[i] = d;
+      measuringCount_++;
+      return;
+    }
+}
+
+/** Only between transactions or right after an address byte: nobody else holds the sequence lock of `d` then. */
+ENGINE_INLINE void Engine::measureEnd(Device* d) {
+  measureDrop(d);
+  d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  measureFinish(d);
+  d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+}
+
 uint32_t Engine::readTrace(uint32_t* out, uint32_t max) {
   uint32_t t = tail_.load(std::memory_order_relaxed);
   const uint32_t h = head_.load(std::memory_order_acquire);
@@ -158,6 +187,7 @@ ENGINE_FN void Engine::serviceOp() {
     Device* old = table_[op->addr & 127];
     table_[op->addr & 127] = op->dev;
     op->dev = old;
+    if (old) measureDrop(old);
   } else if (op->type == OP_COPY) {
     Device* d = op->dev;
     if (d) d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
@@ -167,6 +197,7 @@ ENGINE_FN void Engine::serviceOp() {
     Device* d = op->dev;
     d->online = op->flag;
     d->busy = false;
+    measureDrop(d);  // power cycled
     d->onlineAt = time64() + d->timing.powerOn;
   }
   opState_.store(DONE, std::memory_order_release);
@@ -220,6 +251,8 @@ ENGINE_FN void Engine::transaction() {
 
     const uint64_t now = time64();
     Device* d = table_[ab >> 1];
+    // A measurement that ended while the bus was busy: the master must see its result from here on.
+    if (d && d->measPending && now >= d->measAt) measureEnd(d);
     if (d && (!d->online || now < d->onlineAt)) d = nullptr;
     if (d && d->busy) {
       if (now < d->busyUntil) {
@@ -244,18 +277,26 @@ ENGINE_FN void Engine::transaction() {
     if (e != EV_BYTE) break;
 
     if (ab & 1) {
+      modelReadBegin(d, now);
+      uint32_t taken = 0;
       for (;;) {
+        if (!dirty && modelReadTouchesMem(d)) {
+          dirty = true;
+          d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        }
         const uint8_t v = modelRead(d);
         bool acked = false;
         e = sendByte(v, d->timing.readStretch, d->timing.sdaDelay, acked);
         if (e != EV_BYTE) break;
         d->bytesRead = d->bytesRead + 1;
+        taken++;
         trace((uint32_t)TR_READ << 24 | (acked ? TR_FLAG_ACK << 16 : 0) | v);
         if (!acked) {
           e = waitStartStop();
           break;
         }
       }
+      modelReadEnd(d, time64(), taken);
     } else {
       modelWriteBegin(d);
       uint32_t idx = 0;
@@ -270,7 +311,7 @@ ENGINE_FN void Engine::transaction() {
           }
           wrote = true;
         }
-        modelWrite(d, idx++, b);
+        if (modelWrite(d, idx++, b)) measureStart(d);
         d->bytesWritten = d->bytesWritten + 1;
         trace((uint32_t)TR_WRITE << 24 | TR_FLAG_ACK << 16 | b);
         e = ack(d->timing.writeStretch, d->timing.sdaDelay);
@@ -310,7 +351,15 @@ ENGINE_FN void Engine::run() {
       continue;
     }
     prev = p;
-    if (!(++housekeeping & 0x3FFF)) {
+    ++housekeeping;
+    if (measuringCount_ && !(housekeeping & 0xFF)) {
+      const uint64_t now = time64();
+      for (uint32_t i = 0; i < MAX_MEASURING; i++) {
+        Device* d = measuring_[i];
+        if (d && now >= d->measAt) measureEnd(d);
+      }
+    }
+    if (!(housekeeping & 0x3FFF)) {
       time64();
       if (!hal::alive()) return;
     }

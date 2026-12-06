@@ -7,7 +7,7 @@ A desktop toolbox for debugging INAV. On startup you pick a mode:
 - **Debug log** – a standalone view of the firmware log (`MSP_DEBUGMSG`) with a single connection to the flight controller,
   an equivalent of `dbg-tool`.
 - **Device simulator** – simulates a peripheral connected to the flight controller: an **ADS-B receiver** on a UART,
-  or **I2C devices** (so far an SSD1306 display) through an ESP32 bridge.
+  or **I2C devices** (an SSD1306 display, a PCF8574 I/O expander, a BMP280 barometer, an IST8310 compass, an MS4525DO airspeed sensor) through an ESP32 bridge.
 
 ```
 INAV Configurator  ──TCP/UDP──►  MSP pass-through  ──COM port──►  Flight controller
@@ -83,6 +83,41 @@ and the app always receives the device memory as it was between two transactions
 module would show (segment re-map, COM scan direction, start line, offset, multiplex ratio, inversion, sleep) and the
 state of the controller. On the INAV side the OLED is driven by the `DASHBOARD` feature, on targets built with it.
 
+**PCF8574 / PCF8574T** (addresses 0x20-0x27): the app shows the eight pins – what the flight controller wrote, and
+the resulting level it reads back. Each pin has a switch that pulls it low from outside, like a button or a sensor
+output would; the flight controller sees it with its next read. The INT output is not simulated.
+
+**BMP280** (addresses 0x76 / 0x77): set the temperature and pressure; the flight controller reads the matching raw
+values and compensates them with the calibration data of the datasheet example, so it arrives at what you set. The
+register map (chip id, calibration, `ctrl_meas`, `config`, data) lives in the bridge. A forced measurement (mode 01)
+is timed by the bridge as well (firmware 0.3): after the typical measurement time of the datasheet for the configured
+oversampling (5.5 ms at ×1 / ×1 up to 37.5 ms at ×16 / ×2) the result appears and the mode returns to sleep. The app
+keeps that result ready and does the rest: normal mode follows the conditions, a skipped channel reads 0x80000, the
+resolution follows the oversampling and the IIR setting, 0xB6 in the reset register restores the power-on values. The
+six data bytes always change together. The app follows the flight controller with a delay of about 50 ms, which shows
+in three places: a change of the oversampling changes the measurement time and the resolution from the next
+measurement on, a channel skipped in forced mode holds a value for a moment before it reads 0x80000, and forced mode
+10 (the second code for it) is measured by the app. Measurement noise, the `measuring` status bit and the smoothing of
+the IIR filter are not simulated.
+
+**IST8310** (addresses 0x0C-0x0F, 0x0E by default): set the magnetic field along the three sensor axes in µT. A
+single measurement the flight controller starts (`CNTL1 = 1`) takes 5 ms; then the field appears in the data registers
+at 0.3 µT/LSB, DRDY is set (when DREN allows it) and the sensor is back in stand-by. Reading a data register or STAT2
+clears DRDY. All of that is timed and done by the bridge itself (firmware 0.3), so it does not depend on how fast the
+app is; the app only keeps the next result ready and carries out the soft reset (SRST). The self-test bit inverts the
+polarity. Addresses, scale, range and the 50 ms power-on time are from datasheet V1.8, the register map, its defaults
+and the DRDY behaviour from V1.0. The temperature output, the DRDY pin and DOR are not simulated.
+
+**MS4525DO** (addresses 0x28 / 0x36 / 0x46): the usual I2C airspeed sensor (±1 psi, output type A). It has no
+registers: every read returns the latest sample, two bytes of status and 14-bit pressure, then two bytes with the
+11-bit temperature. Set the differential pressure in Pa (positive = airflow, the way flight controller drivers count
+it) and the temperature; the page shows the indicated airspeed that pressure stands for. The bridge answers the reads
+itself (firmware 0.4, device kind "sample") and marks a sample that is read again within 0.5 ms as stale (status 10),
+like the real part. Flight controllers take the pressure at start-up as zero, so start at 0 Pa. The same protocol is
+used by Honeywell HSC / SSC / ABP sensors. The transfer function, addresses and timing are written from memory of
+the datasheet and of the open-source drivers, not checked against the document; the fault status and the sleep-mode
+variants of the part are not simulated.
+
 **Bus log** lists every transaction the bridge sees, including addresses nobody answers – useful for finding out
 what the flight controller is looking for.
 
@@ -90,7 +125,11 @@ Without hardware: `cd firmware && pio run -e sim`, then `node firmware/host/tcp-
 That runs the same firmware code on the PC with a pretend flight controller drawing on the display.
 
 To add a register-based device (sensor, EEPROM), describe it in `src/shared/i2cDevices.ts`: memory size, register
-address width, which registers the master may write and their reset values. No firmware change is needed.
+address width, which registers the master may write and their reset values. No firmware change is needed. A device
+that does more than hold memory gets a `behaviour` function (see `src/shared/bmp280.ts`): the app calls it with the
+device memory whenever the flight controller has changed it, and applies the memory writes it returns. What must
+happen on time is left to the bridge: `measure` (a register write starts a measurement that ends after a set time
+with a result, a mode change and a ready bit) and `readClear` (status bits a read clears), see `src/shared/ist8310.ts`.
 
 ### UDP and INAV Configurator on the same computer
 
@@ -162,7 +201,7 @@ in the top bar; the app remembers it across restarts.
 | `src/renderer/src/adsb/` | simulator UI: map (Leaflet), aircraft list, form |
 | `firmware/` | ESP32 firmware of the I2C bridge (PlatformIO), its tests and PC build |
 | `src/shared/i2cBridge.ts` | UART protocol of the bridge: framing, payloads, request / response client, bus trace decoder |
-| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture |
+| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/ist8310.ts`, `src/shared/ms4525.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, IST8310 and MS4525DO models |
 | `src/main/i2cSim.ts` | I2C simulator: configures the bridge, mirrors device memory, passes on memory writes |
-| `src/renderer/src/i2c/` | I2C simulator UI: device list, virtual display, timing, bus log |
+| `src/renderer/src/i2c/` | I2C simulator UI: device list, virtual display, I/O expander pins, sensor conditions and registers, timing, bus log |
 | `src/renderer/src/components/` | UI (Material Design 3) |

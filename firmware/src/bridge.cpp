@@ -235,9 +235,11 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       // addr, kind, regAddrBytes, flags, memSize u16, timing
       if (len != 6 + TIMING_BYTES) return reply(cmd, seq, ST_BAD_ARG);
       const uint8_t addr = p[0], kind = p[1];
-      const uint32_t memSize = kind == KIND_SSD1306 ? SSD1306_MEM : rd16(p + 4);
+      const uint32_t memSize = kind == KIND_SSD1306 ? SSD1306_MEM : kind == KIND_PCF8574 ? PCF8574_MEM : rd16(p + 4);
       // 0x00-0x07 and 0x78-0x7F are reserved by the I2C specification.
       if (addr < 0x08 || addr > 0x77 || kind >= KIND_COUNT || p[2] > 2 || memSize == 0 || memSize > MAX_MEM) return reply(cmd, seq, ST_BAD_ARG);
+      if (kind == KIND_SAMPLE && memSize <= SAMPLE_DATA) return reply(cmd, seq, ST_BAD_ARG);
+      if ((p[3] & DEV_FLAG_WRITE_PAIRS) && p[2] != 1) return reply(cmd, seq, ST_BAD_ARG);
       Timing timing;
       if (!readTiming(p + 6, timing)) return reply(cmd, seq, ST_BAD_ARG);
       if (find(addr)) return reply(cmd, seq, ST_EXISTS);
@@ -266,7 +268,7 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       d->timing = timing;
       memset(d->wmask, 0xFF, memSize);
       if (kind == KIND_SSD1306) ssd1306Reset(d->mem);
-      else memset(d->mem, 0, memSize);
+      else memset(d->mem, kind == KIND_PCF8574 ? 0xFF : 0, memSize);  // PCF8574: all pins high after power-on
 
       Op op;
       op.type = OP_INSTALL;
@@ -318,6 +320,68 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       op.type = OP_ONLINE;
       op.dev = d;
       op.flag = p[1] != 0;
+      return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
+    }
+
+    case CMD_DEV_READ_CLEAR: {
+      // addr, then per rule: first u16, last u16, target u16, mask u8. Replaces all rules of the device.
+      if (len < 1 || (len - 1) % 7 || (len - 1) / 7 > MAX_READ_CLEAR) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      if (d->kind != KIND_REGMAP) return reply(cmd, seq, ST_BAD_ARG);
+      ReadClearSet set;
+      set.count = (uint8_t)((len - 1) / 7);
+      for (uint32_t i = 0; i < set.count; i++) {
+        const uint8_t* q = p + 1 + 7 * i;
+        ReadClear& r = set.rules[i];
+        r.first = rd16(q);
+        r.last = rd16(q + 2);
+        r.target = rd16(q + 4);
+        r.mask = q[6];
+        if (r.first > r.last || r.last >= d->memSize || r.target >= d->memSize) return reply(cmd, seq, ST_RANGE);
+      }
+      Op op;
+      op.type = OP_COPY;
+      op.dst = (uint8_t*)&d->readClear;
+      op.src = (const uint8_t*)&set;
+      op.len = sizeof(ReadClearSet);
+      return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
+    }
+
+    case CMD_DEV_MEASURE: {
+      // addr alone switches it off; otherwise addr, trigReg u16, trigMask, trigValue, delayUs u32, clearReg u16,
+      // clearMask, setReg u16, setMask, condReg u16, condMask, copyDst u16, copySrc u16, copyLen
+      if (len != 1 && len != 23) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      if (d->kind != KIND_REGMAP) return reply(cmd, seq, ST_BAD_ARG);
+      Measure ms;
+      if (len == 23) {
+        ms.enabled = true;
+        ms.trigReg = rd16(p + 1);
+        ms.trigMask = p[3];
+        ms.trigValue = p[4];
+        const uint32_t delayUs = rd32(p + 5);
+        ms.clearReg = rd16(p + 9);
+        ms.clearMask = p[11];
+        ms.setReg = rd16(p + 12);
+        ms.setMask = p[14];
+        ms.condReg = rd16(p + 15);
+        ms.condMask = p[17];
+        ms.copyDst = rd16(p + 18);
+        ms.copySrc = rd16(p + 20);
+        ms.copyLen = p[22];
+        if (delayUs > MAX_DELAY_US || ms.copyLen > MAX_MEASURE_COPY) return reply(cmd, seq, ST_BAD_ARG);
+        const uint32_t size = d->memSize;
+        if (ms.trigReg >= size || ms.clearReg >= size || ms.setReg >= size || ms.condReg >= size || (uint32_t)ms.copyDst + ms.copyLen > size || (uint32_t)ms.copySrc + ms.copyLen > size)
+          return reply(cmd, seq, ST_RANGE);
+        ms.delay = (uint64_t)delayUs * hal::TICKS_PER_US;
+      }
+      Op op;
+      op.type = OP_COPY;
+      op.dst = (uint8_t*)&d->measure;
+      op.src = (const uint8_t*)&ms;
+      op.len = sizeof(Measure);
       return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
     }
 

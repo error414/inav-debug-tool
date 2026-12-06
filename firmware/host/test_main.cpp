@@ -52,8 +52,8 @@ static Reply request(uint8_t cmd, const Bytes& payload = {}) {
   return r;
 }
 
-static uint8_t addDevice(uint8_t addr, uint8_t kind, uint32_t memSize, uint8_t regAddrBytes = 1, const TimingUs& t = {}, bool online = true) {
-  Bytes p = {addr, kind, regAddrBytes, DEV_FLAG_AUTO_INCREMENT};
+static uint8_t addDevice(uint8_t addr, uint8_t kind, uint32_t memSize, uint8_t regAddrBytes = 1, const TimingUs& t = {}, bool online = true, uint8_t flags = DEV_FLAG_AUTO_INCREMENT) {
+  Bytes p = {addr, kind, regAddrBytes, flags};
   put16(p, memSize);
   putTiming(p, t);
   const uint8_t st = request(CMD_DEV_ADD, p).status;
@@ -96,7 +96,7 @@ static void testProtocol() {
   SECTION("protocol");
   Reply r = request(CMD_HELLO);
   CHECK(r.status == ST_OK);
-  CHECK(r.data.size() == 24 && r.data[0] == PROTOCOL_VERSION);
+  CHECK(r.data.size() == 24 && r.data[0] == PROTOCOL_VERSION && r.data[2] == FW_MINOR);
   CHECK(get32(r.data, 18) == hal::TICKS_PER_US);
   CHECK(request(0x6F).status == ST_BAD_CMD);
 
@@ -207,6 +207,147 @@ static void testWideAddress() {
   CHECK(r.ok && r.data == Bytes({0x22}));
 }
 
+static void testWritePairs() {
+  SECTION("writes as (register, value) pairs");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x76, KIND_REGMAP, 256, 2, {}, true, DEV_FLAG_AUTO_INCREMENT | DEV_FLAG_WRITE_PAIRS) == ST_BAD_ARG);
+  CHECK(addDevice(0x76, KIND_REGMAP, 256, 1, {}, true, DEV_FLAG_AUTO_INCREMENT | DEV_FLAG_WRITE_PAIRS) == ST_OK);
+  CHECK(memWrite(0x76, 0xF6, {0x00}, SPACE_WRITE_MASK) == ST_OK);
+  // Two registers that are not neighbours in one transaction; 0xF6 is read-only.
+  CHECK(bus.write(0x76, {0xF5, 0x10, 0xF4, 0x27, 0xF6, 0xFF}).ok);
+  CHECK(memRead(0x76, 0xF4, 3).data == Bytes({0x27, 0x10, 0x00}));
+  // Reads still walk through the registers.
+  sim::Result r = bus.read(0x76, {0xF4}, 3);
+  CHECK(r.ok && r.data == Bytes({0x27, 0x10, 0x00}));
+  // A lone register address only moves the pointer and does not lock or change the memory.
+  const uint32_t seq = memRead(0x76, 0, 1).seq;
+  CHECK(bus.write(0x76, {0xF5}).ok);
+  CHECK(memRead(0x76, 0, 1).seq == seq);
+  CHECK(bus.read(0x76, {}, 1).data == Bytes({0x10}));
+}
+
+/** A sensor with a data-ready bit, set up the way the app sets up an IST8310. */
+static void testSensorRules() {
+  SECTION("measurement and read-to-clear rules");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x0E, KIND_REGMAP, 512) == ST_OK);
+  CHECK(addDevice(0x3C, KIND_SSD1306, 0) == ST_OK);
+  CHECK(request(CMD_DEV_READ_CLEAR, {0x3C}).status == ST_BAD_ARG);  // register maps only
+  CHECK(request(CMD_DEV_MEASURE, {0x3C}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_READ_CLEAR, {0x0F}).status == ST_NO_DEVICE);
+  CHECK(request(CMD_DEV_READ_CLEAR, {0x0E, 0x03, 0x00, 0x09, 0x00, 0x00, 0x02, 0x03}).status == ST_RANGE);  // target 0x200
+  CHECK(request(CMD_DEV_READ_CLEAR, {0x0E, 0x03, 0x00, 0x09}).status == ST_BAD_ARG);
+  // Reading 0x03-0x09 clears bits 0 and 1 of register 0x02.
+  CHECK(request(CMD_DEV_READ_CLEAR, {0x0E, 0x03, 0x00, 0x09, 0x00, 0x02, 0x00, 0x03}).status == ST_OK);
+  // 0x0A & 0x0F == 1 starts a measurement of 20 ms. Then: 6 bytes 0x100 -> 0x03, 0x0A &= ~0x0F,
+  // 0x02 |= 0x01 if 0x0B & 0x08.
+  constexpr uint32_t DELAY_US = 20000;
+  Bytes ms = {0x0E};
+  put16(ms, 0x0A);
+  ms.insert(ms.end(), {0x0F, 0x01});
+  put32(ms, DELAY_US);
+  put16(ms, 0x0A);
+  ms.push_back(0x0F);
+  put16(ms, 0x02);
+  ms.push_back(0x01);
+  put16(ms, 0x0B);
+  ms.push_back(0x08);
+  put16(ms, 0x03);
+  put16(ms, 0x100);
+  ms.push_back(6);
+  Bytes bad = ms;
+  bad[22] = 17;
+  CHECK(request(CMD_DEV_MEASURE, bad).status == ST_BAD_ARG);
+  bad = ms;
+  bad[20] = 0xFC;  // copy source 0x1FC + 6 runs past the end
+  CHECK(request(CMD_DEV_MEASURE, bad).status == ST_RANGE);
+  CHECK(request(CMD_DEV_MEASURE, ms).status == ST_OK);
+  CHECK(memWrite(0x0E, 0x0B, {0x0C}) == ST_OK);
+  CHECK(memWrite(0x0E, 0x100, {1, 2, 3, 4, 5, 6}) == ST_OK);
+
+  // Start, then poll the status. All times are taken from bus events, not from this thread.
+  auto measure = [&](bool expectReady) {
+    const sim::Result w = bus.write(0x0E, {0x0A, 0x01});
+    CHECK(w.ok);
+    const uint64_t delay = (uint64_t)DELAY_US * hal::TICKS_PER_US;
+    for (;;) {
+      const sim::Result r = bus.read(0x0E, {0x02}, 1);
+      CHECK(r.ok);
+      const bool ready = r.data[0] & 1;
+      if (r.endTick < w.startTick + delay) CHECK(!ready);  // too early for it to be over
+      if (r.startTick > w.endTick + delay) {
+        CHECK(ready == expectReady);
+        return us(r.startTick - w.endTick);
+      }
+      if (ready) return us(r.startTick - w.endTick);
+    }
+  };
+  const uint32_t seq0 = memRead(0x0E, 0, 1).seq;
+  const double seen = measure(true);
+  std::printf("  data ready seen %.0f us after the write (configured %u us)\n", seen, DELAY_US);
+  // Mode back to 0, the result in the data registers, and the PC sees a new memory generation.
+  Mem m = memRead(0x0E, 0x02, 9);
+  CHECK(m.data == Bytes({0x01, 1, 2, 3, 4, 5, 6, 0x00, 0x00}));
+  CHECK(m.seq != seq0 && !(m.seq & 1));
+  // Reading the status alone leaves it; reading a data register clears it, for the PC as well.
+  CHECK(bus.read(0x0E, {0x02}, 1).data == Bytes({0x01}));
+  CHECK(bus.read(0x0E, {0x02}, 1).data == Bytes({0x01}));
+  // Status and data in one go: the status still shows the bit, then it is gone.
+  CHECK(bus.read(0x0E, {0x02}, 7).data == Bytes({0x01, 1, 2, 3, 4, 5, 6}));
+  CHECK(bus.read(0x0E, {0x02}, 1).data == Bytes({0x00}));
+  const Mem cleared = memRead(0x0E, 0x02, 1);
+  CHECK(cleared.data == Bytes({0x00}) && cleared.seq != m.seq && !(cleared.seq & 1));
+  // With nothing to clear a read does not make a new generation.
+  CHECK(bus.read(0x0E, {0x03}, 6).ok);
+  CHECK(memRead(0x0E, 0, 1).seq == cleared.seq);
+
+  // The result is taken when the measurement ends, not when it starts.
+  CHECK(bus.write(0x0E, {0x0A, 0x01}).ok);
+  CHECK(memWrite(0x0E, 0x100, {9, 8, 7, 6, 5, 4}) == ST_OK);
+  for (;;) {
+    m = memRead(0x0E, 0x02, 9);
+    if (m.data[0] & 1) break;
+    std::this_thread::yield();  // nobody talks to the device: the measurement ends on its own
+  }
+  CHECK(m.data == Bytes({0x01, 9, 8, 7, 6, 5, 4, 0x00, 0x00}));
+  CHECK(bus.read(0x0E, {0x09}, 1).ok);  // the last register of the range clears as well
+  CHECK(memRead(0x0E, 0x02, 1).data == Bytes({0x00}));
+
+  // Without the enable bit the measurement runs, the ready bit stays 0.
+  CHECK(memWrite(0x0E, 0x0B, {0x04}) == ST_OK);
+  CHECK(memWrite(0x0E, 0x100, {6, 6, 6, 6, 6, 6}) == ST_OK);
+  measure(false);
+  CHECK(memRead(0x0E, 0x02, 9).data == Bytes({0x00, 6, 6, 6, 6, 6, 6, 0x00, 0x00}));
+  CHECK(memWrite(0x0E, 0x0B, {0x0C}) == ST_OK);
+
+  // Called off before it ends: nothing happens.
+  CHECK(memWrite(0x0E, 0x100, {7, 7, 7, 7, 7, 7}) == ST_OK);
+  const sim::Result start = bus.write(0x0E, {0x0A, 0x01});
+  const sim::Result off = bus.write(0x0E, {0x0A, 0x00});
+  if (off.endTick < start.startTick + (uint64_t)DELAY_US * hal::TICKS_PER_US) {
+    const uint64_t t0 = bus.ticks();
+    while (us(bus.ticks() - t0) < 2 * DELAY_US) std::this_thread::yield();
+    CHECK(memRead(0x0E, 0x02, 9).data == Bytes({0x00, 6, 6, 6, 6, 6, 6, 0x00, 0x00}));
+  }
+
+  // Other writes do not start one; a removed device with a measurement running is forgotten.
+  CHECK(bus.write(0x0E, {0x0B, 0x0D}).ok);
+  CHECK(bus.write(0x0E, {0x0A, 0x01}).ok);
+  CHECK(request(CMD_DEV_REMOVE, {0x0E}).status == ST_OK);
+  const uint64_t t1 = bus.ticks();
+  while (us(bus.ticks() - t1) < 2 * DELAY_US) std::this_thread::yield();
+  CHECK(!bus.read(0x0E, {0x02}, 1).ok);
+  // Switched off again: a start is just a register write.
+  CHECK(addDevice(0x0E, KIND_REGMAP, 512) == ST_OK);
+  CHECK(request(CMD_DEV_MEASURE, ms).status == ST_OK);
+  CHECK(request(CMD_DEV_MEASURE, {0x0E}).status == ST_OK);
+  CHECK(request(CMD_DEV_READ_CLEAR, {0x0E}).status == ST_OK);
+  CHECK(bus.write(0x0E, {0x0A, 0x01}).ok);
+  const uint64_t t2 = bus.ticks();
+  while (us(bus.ticks() - t2) < 2 * DELAY_US) std::this_thread::yield();
+  CHECK(memRead(0x0E, 0x0A, 1).data == Bytes({0x01}));
+}
+
 static void testTiming() {
   SECTION("timing");
   CHECK(request(CMD_RESET).status == ST_OK);
@@ -313,6 +454,81 @@ static void testSsd1306() {
   CHECK(memRead(0x3C, 7 * 128, 2).data == Bytes({0xAA, 0xBB}));
   CHECK(bus.write(0x3C, {0x00, 0xFF}).ok);  // not a command
   CHECK(memRead(0x3C, SSD1306_STATE + S_UNKNOWN_CMDS, 1).data == Bytes({1}));
+}
+
+static void testPcf8574() {
+  SECTION("PCF8574");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x20, KIND_PCF8574, 0) == ST_OK);
+  CHECK(memRead(0x20, 0, 2).data == Bytes({0xFF, 0xFF}));
+  CHECK(bus.read(0x20, {}, 1).data == Bytes({0xFF}));  // power-on: all pins high
+
+  // The master drives P0-P3 low and leaves P4-P7 as inputs; something outside pulls P7 and P1 low.
+  CHECK(bus.write(0x20, {0xF0}).ok);
+  CHECK(memRead(0x20, PCF8574_LATCH, 1).data == Bytes({0xF0}));
+  CHECK(memWrite(0x20, PCF8574_INPUTS, {0x7D}) == ST_OK);
+  CHECK(bus.read(0x20, {}, 3).data == Bytes({0x70, 0x70, 0x70}));
+  // A write does not touch what the outside world does; several bytes in one write end with the last one.
+  CHECK(bus.write(0x20, {0x00, 0xAA, 0xFF}).ok);
+  CHECK(memRead(0x20, 0, 2).data == Bytes({0xFF, 0x7D}));
+  CHECK(bus.read(0x20, {}, 1).data == Bytes({0x7D}));
+}
+
+static void testSample() {
+  SECTION("sample device (sensor without registers)");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x28, KIND_SAMPLE, 4, 0) == ST_BAD_ARG);  // no room for a sample
+  CHECK(addDevice(0x28, KIND_SAMPLE, 8, 0) == ST_OK);
+  // Stale mask 0x80, a new sample every 500 us, sample 1F FF 60 A0.
+  CHECK(memWrite(0x28, 0, {0x80, 0x00, 0xF4, 0x01, 0x1F, 0xFF, 0x60, 0xA0}) == ST_OK);
+  const uint32_t seq = memRead(0x28, 0, 1).seq;
+
+  // Two reads back to back, the way a driver double-checks: the second one is told it got the same sample again.
+  sim::Segment rd;
+  rd.addr = 0x28;
+  rd.read = true;
+  rd.readLen = 4;
+  sim::Transfer twice;
+  twice.segments = {rd, rd};
+  sim::Result r = bus.transfer(twice);
+  CHECK(r.ok && r.data == Bytes({0x1F, 0xFF, 0x60, 0xA0, 0x9F, 0xFF, 0x60, 0xA0}));
+  // 500 us later there is a new one. Every read starts at the first byte; past the sample the bus reads 0xFF.
+  uint64_t t0 = bus.ticks();
+  while (us(bus.ticks() - t0) < 2000) std::this_thread::yield();
+  r = bus.read(0x28, {}, 6);
+  CHECK(r.ok && r.data == Bytes({0x1F, 0xFF, 0x60, 0xA0, 0xFF, 0xFF}));
+  t0 = bus.ticks();
+  while (us(bus.ticks() - t0) < 2000) std::this_thread::yield();
+  CHECK(bus.read(0x28, {}, 2).data == Bytes({0x1F, 0xFF}));
+
+  // A slow sensor (50 ms): polling it faster than that returns stale samples until the time is up.
+  CHECK(memWrite(0x28, SAMPLE_PERIOD, {0x50, 0xC3}) == ST_OK);
+  t0 = bus.ticks();
+  while (us(bus.ticks() - t0) < 2000) std::this_thread::yield();
+  const sim::Result first = bus.read(0x28, {}, 4);
+  CHECK(first.data[0] == 0x1F);
+  const uint64_t period = 50000ull * hal::TICKS_PER_US;
+  for (;;) {
+    r = bus.read(0x28, {}, 4);
+    const bool stale = r.data[0] & 0x80;
+    if (r.endTick < first.startTick + period) CHECK(stale);
+    if (r.startTick > first.endTick + period) {
+      CHECK(!stale);
+      break;
+    }
+    if (!stale) break;
+  }
+  // The PC changes the sample between two transactions; period 0 switches the stale status off.
+  CHECK(memWrite(0x28, SAMPLE_PERIOD, {0x00, 0x00, 0x20, 0x01, 0x02, 0x03}) == ST_OK);
+  twice.segments = {rd, rd};
+  r = bus.transfer(twice);
+  CHECK(r.ok && r.data == Bytes({0x20, 0x01, 0x02, 0x03, 0x20, 0x01, 0x02, 0x03}));
+  // Writes are acknowledged and change nothing, not even the memory generation... apart from the PC's own writes.
+  const uint32_t seq2 = memRead(0x28, 0, 1).seq;
+  CHECK(seq2 != seq);
+  CHECK(bus.write(0x28, {0xFF, 0x55}).ok);
+  const Mem m = memRead(0x28, 0, 8);
+  CHECK(m.seq == seq2 && m.data == Bytes({0x80, 0x00, 0x00, 0x00, 0x20, 0x01, 0x02, 0x03}));
 }
 
 static void testTrace() {
@@ -451,8 +667,12 @@ int main() {
   testProtocol();
   for (uint32_t hz : {100000u, 400000u, 800000u}) testRegmap(hz);
   testWideAddress();
+  testWritePairs();
+  testSensorRules();
   testTiming();
   testSsd1306();
+  testPcf8574();
+  testSample();
   testTrace();
   testRecovery();
   for (uint32_t hz : {100000u, 400000u, 800000u}) testAtomicity(hz);

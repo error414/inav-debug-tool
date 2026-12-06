@@ -79,10 +79,18 @@ class Engine {
   Ev waitStartStop();
   uint64_t time64();
   void trace(uint32_t entry);
+  void measureStart(Device* d);
+  void measureEnd(Device* d);
+  void measureDrop(Device* d);
 
   Device* table_[128] = {};
   std::atomic<uint32_t> opState_{IDLE};
   Op* volatile op_ = nullptr;
+  // Devices with a measurement running, so that it also ends while nobody talks to them. A device that does not
+  // fit here still finishes: the next time it is addressed.
+  static constexpr uint32_t MAX_MEASURING = 4;
+  Device* measuring_[MAX_MEASURING] = {};
+  uint32_t measuringCount_ = 0;
   uint64_t t64_ = 0;
   uint32_t last32_ = 0;
 

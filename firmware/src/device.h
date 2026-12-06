@@ -10,10 +10,19 @@ namespace bridge {
 enum DeviceKind : uint8_t {
   KIND_REGMAP = 0,   // register pointer + memory, like most sensors and EEPROMs
   KIND_SSD1306 = 1,  // OLED controller: command interpreter + display RAM
+  KIND_PCF8574 = 2,  // 8-bit quasi-bidirectional I/O expander: no registers, one port
+  KIND_SAMPLE = 3,   // sensor without registers: every read returns the latest sample from its first byte
   KIND_COUNT
 };
 
-enum : uint8_t { DEV_FLAG_AUTO_INCREMENT = 0x01 };
+enum : uint8_t {
+  DEV_FLAG_AUTO_INCREMENT = 0x01,
+  /**
+   * Register map only: a write is a list of (register address, value) pairs and does not auto-increment,
+   * the way Bosch sensors (BMP280, BME280, ...) take multi-byte writes. Needs a 1-byte register address.
+   */
+  DEV_FLAG_WRITE_PAIRS = 0x02,
+};
 
 constexpr uint32_t MAX_MEM = 4096;
 constexpr uint32_t MAX_DEVICES = 16;
@@ -51,6 +60,47 @@ enum Ssd1306State : uint8_t {
   S_DATA_COUNT = 28,  // u32
 };
 
+// PCF8574 memory image. A pin is low when the master wrote 0 to it or when something outside pulls it low;
+// a pin written 1 is only weakly pulled up, which is how the part does inputs.
+constexpr uint32_t PCF8574_LATCH = 0;   // last byte the master wrote; 0xFF after power-on
+constexpr uint32_t PCF8574_INPUTS = 1;  // levels forced from outside (set by the PC): 0 = pulled low, 1 = left alone
+constexpr uint32_t PCF8574_MEM = 2;
+
+// Sample device memory image. This is how digital-output pressure sensors talk (TE MS4525DO, Honeywell HSC / SSC /
+// ABP): no register address, every read starts at the first byte of the latest sample, and a sample that was
+// already fetched comes with a "stale" status until the sensor has made a new one.
+constexpr uint32_t SAMPLE_STALE_MASK = 0;  // ORed into the first byte of a read while the sample is stale
+constexpr uint32_t SAMPLE_PERIOD = 2;      // u16, microseconds between two samples of the sensor; 0 = never stale
+constexpr uint32_t SAMPLE_DATA = 4;        // the sample, set by the PC; reads past its end return 0xFF
+
+// Register map only: things a sensor does on its own, described by the PC and carried out by the I2C core.
+
+/** Reading any register in first..last clears the bits `mask` of register `target` (status bits cleared by a read). */
+struct ReadClear {
+  uint16_t first, last, target;
+  uint8_t mask;
+};
+constexpr uint32_t MAX_READ_CLEAR = 4;
+struct ReadClearSet {
+  uint8_t count = 0;
+  ReadClear rules[MAX_READ_CLEAR] = {};
+};
+
+/**
+ * A measurement the master starts by writing a register. When a write leaves (mem[trigReg] & trigMask) == trigValue,
+ * the device works for `delay`; then, in one piece: `copyLen` bytes go from copySrc to copyDst (the result the PC
+ * keeps ready), the bits clearMask of clearReg are cleared (mode back to idle) and the bits setMask of setReg are
+ * set (data ready), the latter only when condMask is 0 or (mem[condReg] & condMask) is not.
+ * If the trigger value is gone by then, nothing happens.
+ */
+constexpr uint32_t MAX_MEASURE_COPY = 16;
+struct Measure {
+  bool enabled = false;
+  uint8_t trigMask = 0, trigValue = 0, clearMask = 0, setMask = 0, condMask = 0, copyLen = 0;
+  uint16_t trigReg = 0, clearReg = 0, setReg = 0, condReg = 0, copyDst = 0, copySrc = 0;
+  uint64_t delay = 0;  // HAL ticks
+};
+
 /** Everything in HAL ticks, converted by the protocol side. */
 struct Timing {
   uint32_t addrStretch;   // SCL held low before the address is acknowledged
@@ -71,6 +121,8 @@ struct Device {
   /** Per byte: bits the I2C master may change. */
   uint8_t* wmask = nullptr;
   Timing timing = {};
+  ReadClearSet readClear;
+  Measure measure;
 
   /**
    * Sequence lock of `mem`. Odd while the I2C core is changing the memory, incremented again when it is done,
@@ -84,6 +136,10 @@ struct Device {
   uint64_t onlineAt = 0;
   uint64_t busyUntil = 0;
   uint32_t ptr = 0;
+  bool stale = false;      // sample device: the read in progress returns a sample that was fetched before
+  uint64_t freshAt = 0;    // sample device: when the next sample is there
+  bool measPending = false;  // a measurement is running and ends at measAt
+  uint64_t measAt = 0;
   // SSD1306 parser; a command and its arguments may arrive in separate transactions
   uint8_t ctrl = 0;
   uint8_t cmd = 0;
@@ -223,27 +279,93 @@ ENGINE_INLINE void ssd1306Write(Device* d, uint8_t b) {
 ENGINE_INLINE void modelWriteBegin(Device* d) { d->ctrl = SSD_CTRL_EXPECT; }
 
 /** True when byte `idx` of a write transaction is going to change `mem` (so the sequence lock must be taken). */
-ENGINE_INLINE bool modelWriteTouchesMem(const Device* d, uint32_t idx) { return d->kind == KIND_SSD1306 || idx >= d->regAddrBytes; }
+ENGINE_INLINE bool modelWriteTouchesMem(const Device* d, uint32_t idx) {
+  if (d->kind == KIND_SAMPLE) return false;
+  if (d->kind != KIND_REGMAP) return true;
+  if (d->flags & DEV_FLAG_WRITE_PAIRS) return idx & 1;
+  return idx >= d->regAddrBytes;
+}
 
-ENGINE_INLINE void modelWrite(Device* d, uint32_t idx, uint8_t b) {
-  if (d->kind == KIND_SSD1306) return ssd1306Write(d, b);
-  if (idx < d->regAddrBytes) {
-    d->ptr = idx == 0 ? b : (d->ptr << 8) | b;
-    return;
+/** Takes one byte of a write. True when it started a measurement (see Measure). */
+ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
+  if (d->kind == KIND_SSD1306) {
+    ssd1306Write(d, b);
+    return false;
+  }
+  if (d->kind == KIND_PCF8574) {
+    // Every byte of a write goes straight to the port.
+    d->mem[PCF8574_LATCH] = b;
+    return false;
+  }
+  if (d->kind == KIND_SAMPLE) return false;  // nothing to write to; acknowledged and ignored
+  const bool pairs = d->flags & DEV_FLAG_WRITE_PAIRS;
+  if (pairs ? !(idx & 1) : idx < d->regAddrBytes) {
+    d->ptr = (pairs || idx == 0) ? b : (d->ptr << 8) | b;
+    return false;
   }
   uint32_t p = d->ptr;
   if (p >= d->memSize) p %= d->memSize;
   const uint8_t m = d->wmask[p];
   d->mem[p] = (d->mem[p] & ~m) | (b & m);
-  if (d->flags & DEV_FLAG_AUTO_INCREMENT) d->ptr = p + 1;
+  if (!pairs && (d->flags & DEV_FLAG_AUTO_INCREMENT)) d->ptr = p + 1;
+  const Measure& ms = d->measure;
+  return ms.enabled && p == ms.trigReg && (d->mem[p] & ms.trigMask) == ms.trigValue;
+}
+
+/** The end of a measurement. The caller holds the sequence lock. */
+ENGINE_INLINE void measureFinish(Device* d) {
+  const Measure& ms = d->measure;
+  if (!ms.enabled || (d->mem[ms.trigReg] & ms.trigMask) != ms.trigValue) return;  // switched off or called off meanwhile
+  for (uint32_t i = 0; i < ms.copyLen; i++) d->mem[ms.copyDst + i] = d->mem[ms.copySrc + i];
+  d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
+  if (!ms.condMask || (d->mem[ms.condReg] & ms.condMask)) d->mem[ms.setReg] |= ms.setMask;
+}
+
+/** True when the next byte the master reads is going to change `mem` (so the sequence lock must be taken). */
+ENGINE_INLINE bool modelReadTouchesMem(const Device* d) {
+  if (d->kind != KIND_REGMAP || !d->readClear.count) return false;
+  uint32_t p = d->ptr;
+  if (p >= d->memSize) p %= d->memSize;
+  for (uint32_t i = 0; i < d->readClear.count; i++) {
+    const ReadClear& r = d->readClear.rules[i];
+    if (p >= r.first && p <= r.last && (d->mem[r.target] & r.mask)) return true;
+  }
+  return false;
+}
+
+/** The start of a read transaction. */
+ENGINE_INLINE void modelReadBegin(Device* d, uint64_t now) {
+  if (d->kind != KIND_SAMPLE) return;
+  d->ptr = 0;
+  d->stale = (d->mem[SAMPLE_PERIOD] | d->mem[SAMPLE_PERIOD + 1]) && now < d->freshAt;
+}
+
+/** The end of a read transaction in which the master took `bytes` bytes. */
+ENGINE_INLINE void modelReadEnd(Device* d, uint64_t now, uint32_t bytes) {
+  if (d->kind != KIND_SAMPLE || !bytes) return;
+  const uint32_t periodUs = d->mem[SAMPLE_PERIOD] | (uint32_t)d->mem[SAMPLE_PERIOD + 1] << 8;
+  // A stale sample stays stale until the sensor is done with the one it is working on.
+  if (!d->stale) d->freshAt = now + (uint64_t)periodUs * hal::TICKS_PER_US;
 }
 
 ENGINE_INLINE uint8_t modelRead(Device* d) {
   if (d->kind == KIND_SSD1306) return d->mem[SSD1306_STATE + S_DISPLAY_ON] ? 0x00 : 0x40;  // status: bit 6 = display off
+  if (d->kind == KIND_PCF8574) return d->mem[PCF8574_LATCH] & d->mem[PCF8574_INPUTS];  // the pins, sampled for every byte
+  if (d->kind == KIND_SAMPLE) {
+    const uint32_t i = d->ptr++;
+    if (SAMPLE_DATA + i >= d->memSize) return 0xFF;
+    return d->mem[SAMPLE_DATA + i] | (i == 0 && d->stale ? d->mem[SAMPLE_STALE_MASK] : 0);
+  }
   uint32_t p = d->ptr;
   if (p >= d->memSize) p %= d->memSize;
   if (d->flags & DEV_FLAG_AUTO_INCREMENT) d->ptr = p + 1;
-  return d->mem[p];
+  // The master gets the value from before the read: a status register that clears itself still shows its bits once.
+  const uint8_t v = d->mem[p];
+  for (uint32_t i = 0; i < d->readClear.count; i++) {
+    const ReadClear& r = d->readClear.rules[i];
+    if (p >= r.first && p <= r.last) d->mem[r.target] &= (uint8_t)~r.mask;
+  }
+  return v;
 }
 
 }  // namespace bridge
