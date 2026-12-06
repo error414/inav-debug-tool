@@ -3,6 +3,8 @@ import { BRIDGE_DEFAULT_BAUD, MAX_DELAY_US, MAX_FAULT_OF, MAX_SDA_DELAY_NS, type
 import {
   decodePcf8574,
   deviceFaults,
+  deviceParamsAt,
+  hasGenerators,
   deviceType,
   hexAddress,
   I2C_DEVICE_TYPES,
@@ -208,8 +210,11 @@ function TraceLine({ record, first }: { record: I2cTraceRecord; first: number })
 }
 
 /** A quantity derived from the conditions of a sensor, shown under its inputs. */
-function conditionsNote(device: I2cDeviceConfig): string | undefined {
-  const p = device.params ?? {}
+function conditionsNote(device: I2cDeviceConfig, live: boolean): string | undefined {
+  const type = deviceType(device.type)
+  // Without the bridge the functions stand still: nothing to derive from a value nobody measures.
+  if (type && !live && hasGenerators(type, device)) return undefined
+  const p = type ? deviceParamsAt(type, device, Date.now()) : (device.params ?? {})
   if (device.type === 'bmp280') return `Standard atmosphere altitude at this pressure: ${pressureAltitudeM(p.pressureHpa ?? 1013.25).toFixed(0)} m`
   if (device.type === 'ist8310') {
     const [x, y, z] = [p.fieldX ?? 20, p.fieldY ?? 0, p.fieldZ ?? 43]
@@ -533,7 +538,9 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                   type={selectedType}
                   memory={selectedMemory}
                   onParams={(params) => updateDevice({ ...selected, params })}
-                  note={conditionsNote(selected)}
+                  onGenerators={(generators) => updateDevice({ ...selected, generators })}
+                  live={status.ready}
+                  note={conditionsNote(selected, status.ready)}
                 />
               )}
               {selected.type === 'pcf8574' && <Pcf8574Port memory={selectedMemory} onInputs={(inputs) => void setPcfInputs(selected.id, inputs)} />}

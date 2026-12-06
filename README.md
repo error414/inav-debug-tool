@@ -88,6 +88,10 @@ state of the controller. On the INAV side the OLED is driven by the `DASHBOARD` 
 the resulting level it reads back. Each pin has a switch that pulls it low from outside, like a button or a sensor
 output would; the flight controller sees it with its next read. The INT output is not simulated.
 
+Every condition of a sensor (temperature, pressure, field, ...) is either **Constant** or follows a function. So far
+there is **Sine**: the value swings between a minimum and a maximum once per period (0.5 s and slower). The app
+computes the value about 25 times a second and keeps the sensor in the bridge up to date.
+
 **BMP280** (addresses 0x76 / 0x77): set the temperature and pressure; the flight controller reads the matching raw
 values and compensates them with the calibration data of the datasheet example, so it arrives at what you set. The
 register map (chip id, calibration, `ctrl_meas`, `config`, data) lives in the bridge. A forced measurement (mode 01)

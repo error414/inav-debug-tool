@@ -3,8 +3,9 @@ import {
   buildResetImage,
   buildWriteMask,
   deviceFaults,
-  deviceParams,
+  deviceParamsAt,
   deviceType,
+  hasGenerators,
   idleI2cStatus,
   nonDefaultRuns,
   validateDevices,
@@ -274,7 +275,7 @@ export class I2cSimulator {
         if (JSON.stringify(deviceFaults(old)) !== JSON.stringify(deviceFaults(d))) await this.sendFaults(client, d)
         if (old.online !== d.online) await client.request(Cmd.DEV_ONLINE, Uint8Array.of(d.address, d.online ? 1 : 0))
         // New conditions: look at the device memory again, its behaviour may have something to do.
-        if (JSON.stringify(old.params) !== JSON.stringify(d.params)) this.lastSeq.delete(d.address)
+        if (JSON.stringify([old.params, old.generators]) !== JSON.stringify([d.params, d.generators])) this.lastSeq.delete(d.address)
       }
       this.applied.set(d.id, structuredClone(d))
     }
@@ -314,7 +315,7 @@ export class I2cSimulator {
     }
     // What the device itself would have ready at power-on, so the first transaction already finds it.
     if (type.behaviour) {
-      for (const w of type.behaviour(deviceParams(type, d), buildResetImage(type))) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), bridge.maxAtomicWrite)
+      for (const w of type.behaviour(deviceParamsAt(type, d, Date.now()), buildResetImage(type))) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), bridge.maxAtomicWrite)
     }
     if (faulty) await this.sendFaults(client, d)
     if (d.online) await client.request(Cmd.DEV_ONLINE, Uint8Array.of(d.address, 1))
@@ -335,10 +336,18 @@ export class I2cSimulator {
       if (gen !== this.generation || client !== this.client) return
       this.stats = stats
       for (const d of stats.devices) {
-        if (this.lastSeq.get(d.address) === d.seq) continue
         const config = [...this.applied.values()].find((c) => c.address === d.address)
         const type = config && deviceType(config.type)
         if (!config || !type) continue
+        if (this.lastSeq.get(d.address) === d.seq) {
+          // Nothing happened to the memory, but conditions that follow a function have moved on.
+          const known = this.snapshots.get(config.id)
+          if (type.behaviour && this.bridge && known && hasGenerators(type, config)) {
+            for (const w of type.behaviour(deviceParamsAt(type, config, Date.now()), known.data)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), this.bridge.maxAtomicWrite)
+            if (gen !== this.generation || client !== this.client) return
+          }
+          continue
+        }
         // One request for the whole memory: a single consistent picture, never a mix of two frames.
         const mem = await client.readMemory(d.address, 0, this.memSize.get(d.address) ?? type.memSize, this.lastSeq.get(d.address))
         if (gen !== this.generation || client !== this.client) return
@@ -350,7 +359,7 @@ export class I2cSimulator {
         // The device reacts to what the master wrote (or to new conditions). Its writes change the memory again,
         // so the next round comes back here until the behaviour has nothing left to do.
         if (type.behaviour && this.bridge) {
-          for (const w of type.behaviour(deviceParams(type, config), mem.data)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), this.bridge.maxAtomicWrite)
+          for (const w of type.behaviour(deviceParamsAt(type, config, Date.now()), mem.data)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), this.bridge.maxAtomicWrite)
           if (gen !== this.generation || client !== this.client) return
         }
         // The master changed what decides how long a measurement takes (oversampling): tell the bridge.

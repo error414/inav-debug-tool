@@ -1234,6 +1234,17 @@ body {
 .sensor-stage > .notice { width: min(100%, 640px); }
 .sensor-inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 20px; }
 .sensor-input { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.sensor-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--shape-sm, 8px);
+  background: var(--md-sys-color-surface-container);
+}
+.sensor-card .sensor-box .field { --field-bg: var(--md-sys-color-surface-container); }
+.sensor-box-title { display: flex; align-items: center; gap: 6px; color: var(--md-sys-color-on-surface-variant); }
 .sensor-input input[type='range'] { width: 100%; accent-color: var(--md-sys-color-primary); }
 .regs { width: 100%; border-collapse: collapse; }
 .regs th { text-align: left; font-weight: 500; color: var(--md-sys-color-on-surface-variant); padding: 4px 8px 4px 0; }

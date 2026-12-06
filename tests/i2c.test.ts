@@ -23,7 +23,7 @@ import {
   encodeReadClear,
   type BridgeFrame
 } from '@shared/i2cBridge'
-import { buildResetImage, buildWriteMask, decodePcf8574, deviceFaults, deviceType, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
+import { buildResetImage, buildWriteMask, decodePcf8574, defaultGenerator, deviceFaults, deviceParamsAt, deviceType, hasGenerators, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
 import { BMP280_NEXT, BMP280_REG, bmp280Behaviour, bmp280Compensate, bmp280MeasureUs, bmp280Raw, decodeBmp280 } from '@shared/bmp280'
 import { decodeIst8310, IST8310_NEXT, IST8310_REG, ist8310Behaviour, ist8310Raw } from '@shared/ist8310'
 import { airspeedMs, decodeMs4525, ms4525Behaviour, ms4525PressureRaw, ms4525TemperatureRaw } from '@shared/ms4525'
@@ -197,6 +197,44 @@ describe('device definitions', () => {
     expect(deviceFaults({ ...a, faults: undefined })).toEqual(deviceFaults(a))
     expect(deviceFaults({ ...a, faults: { noAnswer: { count: 5, of: 3 } } }).noAnswer.count).toBe(0)
     expect(deviceFaults({ ...a, faults: { noAnswer: { count: 1, of: 3 } } }).noAnswer).toEqual({ count: 1, of: 3 })
+  })
+})
+
+describe('conditions that follow a function', () => {
+  const bmp = deviceType('bmp280')!
+  const device = { ...newI2cDevice(bmp, []), params: { temperatureC: 20, pressureHpa: 1000 } }
+
+  it('keeps the set values without a function', () => {
+    expect(hasGenerators(bmp, device)).toBe(false)
+    expect(deviceParamsAt(bmp, device, 123456)).toEqual({ temperatureC: 20, pressureHpa: 1000 })
+  })
+
+  it('swings a sine between min and max once per period and leaves the other conditions alone', () => {
+    const wave = { ...device, generators: { temperatureC: { fn: 'sine' as const, min: 10, max: 30, periodS: 2 } } }
+    expect(hasGenerators(bmp, wave)).toBe(true)
+    const at = (ms: number): number => deviceParamsAt(bmp, wave, ms).temperatureC
+    expect([at(0), at(500), at(1000), at(1500), at(2000)].map((v) => Number(v.toFixed(6)))).toEqual([20, 30, 20, 10, 20])
+    expect(at(250)).toBeCloseTo(20 + 10 * Math.SQRT1_2, 9)
+    expect(deviceParamsAt(bmp, wave, 500).pressureHpa).toBe(1000)
+    // The sensor follows: what its behaviour writes differs from one moment to the next.
+    const mem = buildResetImage(bmp)
+    expect(bmp280Behaviour(deviceParamsAt(bmp, wave, 500), mem)).not.toEqual(bmp280Behaviour(deviceParamsAt(bmp, wave, 1500), mem))
+  })
+
+  it('ignores a function that makes no sense and offers a wave around the current value', () => {
+    const p = bmp.params![0]
+    for (const g of [
+      { fn: 'sine' as const, min: 30, max: 10, periodS: 2 },
+      { fn: 'sine' as const, min: -100, max: 10, periodS: 2 },
+      { fn: 'sine' as const, min: 10, max: 30, periodS: 0 },
+      { fn: 'constant' as const, min: 10, max: 30, periodS: 2 }
+    ]) {
+      const odd = { ...device, generators: { temperatureC: g } }
+      expect(hasGenerators(bmp, odd)).toBe(false)
+      expect(deviceParamsAt(bmp, odd, 500).temperatureC).toBe(20)
+    }
+    expect(defaultGenerator(p, 20)).toEqual({ fn: 'sine', min: 7.5, max: 32.5, periodS: 2 })
+    expect(defaultGenerator(p, 84)).toMatchObject({ min: 71.5, max: 85 })
   })
 })
 

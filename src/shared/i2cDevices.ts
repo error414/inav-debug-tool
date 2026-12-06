@@ -96,7 +96,47 @@ export interface I2cDeviceConfig {
   online: boolean
   timing: I2cTiming
   params?: Record<string, number>
+  /** Conditions that change in time by themselves, by parameter key; the others keep the value in `params`. */
+  generators?: Record<string, I2cParamGenerator>
   faults?: I2cFaults
+}
+
+/** How a condition changes in time. The app computes the value and keeps the device memory up to date. */
+export type I2cParamFunction = 'constant' | 'sine'
+
+export interface I2cParamGenerator {
+  fn: I2cParamFunction
+  /** Sine: the value swings between these two ... */
+  min: number
+  max: number
+  /** ... once in this many seconds. */
+  periodS: number
+}
+
+export const I2C_PARAM_FUNCTIONS: { value: I2cParamFunction; label: string }[] = [
+  { value: 'constant', label: 'Constant' },
+  { value: 'sine', label: 'Sine' }
+]
+/** The app refreshes a changing value about 25 times a second, so a faster wave would only be steps. */
+export const MIN_GENERATOR_PERIOD_S = 0.5
+export const MAX_GENERATOR_PERIOD_S = 3600
+
+export const validGenerator = (p: I2cParamDef, g: I2cParamGenerator): boolean =>
+  [g.min, g.max, g.periodS].every(Number.isFinite) && g.min >= p.min && g.max <= p.max && g.min <= g.max && g.periodS >= MIN_GENERATOR_PERIOD_S && g.periodS <= MAX_GENERATOR_PERIOD_S
+
+/** The function that drives a condition, or null when it simply has the value the user set. */
+export function paramGenerator(p: I2cParamDef, device: I2cDeviceConfig): I2cParamGenerator | null {
+  const g = device.generators?.[p.key]
+  return g && g.fn === 'sine' && validGenerator(p, g) ? g : null
+}
+
+export const hasGenerators = (type: I2cDeviceType, device: I2cDeviceConfig): boolean => (type.params ?? []).some((p) => paramGenerator(p, device) !== null)
+
+/** A sensible wave to start from: around the current value, a tenth of the range either way, every 2 seconds. */
+export function defaultGenerator(p: I2cParamDef, value: number): I2cParamGenerator {
+  const swing = (p.max - p.min) / 10
+  const round = (v: number): number => Number(v.toFixed(3))
+  return { fn: 'sine', min: round(Math.max(p.min, value - swing)), max: round(Math.min(p.max, value + swing)), periodS: 2 }
 }
 
 /** The faults of a device; anything missing or impossible counts as no fault. */
@@ -294,6 +334,18 @@ export function deviceParams(type: I2cDeviceType, device: I2cDeviceConfig): Reco
   for (const p of type.params ?? []) {
     const value = device.params?.[p.key]
     if (typeof value === 'number' && Number.isFinite(value)) out[p.key] = Math.min(p.max, Math.max(p.min, value))
+  }
+  return out
+}
+
+/** The conditions of a device at a moment in time: the set values, or what their functions give then. */
+export function deviceParamsAt(type: I2cDeviceType, device: I2cDeviceConfig, timeMs: number): Record<string, number> {
+  const out = deviceParams(type, device)
+  for (const p of type.params ?? []) {
+    const g = paramGenerator(p, device)
+    if (!g) continue
+    const value = (g.min + g.max) / 2 + ((g.max - g.min) / 2) * Math.sin((2 * Math.PI * timeMs) / (g.periodS * 1000))
+    out[p.key] = Math.min(p.max, Math.max(p.min, value))
   }
   return out
 }

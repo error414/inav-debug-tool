@@ -1,6 +1,19 @@
-import { useState, type ReactNode } from 'react'
-import { deviceParams, type I2cDeviceConfig, type I2cDeviceType } from '@shared/i2cDevices'
-import { Icon, TextField } from '../components/ui'
+import { useEffect, useState, type ReactNode } from 'react'
+import {
+  defaultGenerator,
+  deviceParams,
+  deviceParamsAt,
+  hasGenerators,
+  I2C_PARAM_FUNCTIONS,
+  MAX_GENERATOR_PERIOD_S,
+  MIN_GENERATOR_PERIOD_S,
+  paramGenerator,
+  validGenerator,
+  type I2cDeviceConfig,
+  type I2cDeviceType,
+  type I2cParamGenerator
+} from '@shared/i2cDevices'
+import { Icon, SelectField, TextField } from '../components/ui'
 
 const hex = (value: number, digits = 2): string => value.toString(16).toUpperCase().padStart(digits, '0')
 
@@ -10,13 +23,27 @@ interface ConditionsProps {
   /** Current device memory; null before the first copy arrives. */
   memory: Uint8Array | null
   onParams: (params: Record<string, number>) => void
+  onGenerators: (generators: Record<string, I2cParamGenerator>) => void
+  /** The bridge is connected and simulating: only then do the functions run. */
+  live: boolean
   /** Extra line under the inputs, e.g. a derived quantity. */
   note?: ReactNode
 }
 
 /** A sensor: the conditions it measures, set by the user, and what the flight controller makes of them. */
-export function DeviceConditions({ device, type, memory, onParams, note }: ConditionsProps): ReactNode {
+export function DeviceConditions({ device, type, memory, onParams, onGenerators, live, note }: ConditionsProps): ReactNode {
   const params = deviceParams(type, device)
+  const animated = live && hasGenerators(type, device)
+  // Values that follow a function move by themselves: keep what is shown here moving with them.
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    if (!animated) return
+    const timer = setInterval(() => setTick((t) => t + 1), 100)
+    return () => clearInterval(timer)
+  }, [animated])
+  const now = animated ? deviceParamsAt(type, device, Date.now()) : params
+  const num = (text: string): number => (text.trim() === '' ? NaN : Number(text.replace(',', '.')))
+  const digits = (step: number): number => (step >= 1 ? 0 : step >= 0.1 ? 1 : 2)
   // Text being typed; the device only gets values that are valid.
   const [draft, setDraft] = useState<Record<string, string>>({})
   const rows = memory && type.describe ? type.describe(memory) : null
@@ -28,10 +55,84 @@ export function DeviceConditions({ device, type, memory, onParams, note }: Condi
             const text = draft[p.key] ?? String(params[p.key])
             const value = Number(text.replace(',', '.'))
             const valid = text.trim() !== '' && Number.isFinite(value) && value >= p.min && value <= p.max
+            const generator = paramGenerator(p, device)
+            const select = (
+              <SelectField
+                label="Changes in time"
+                value={generator ? generator.fn : 'constant'}
+                options={I2C_PARAM_FUNCTIONS}
+                title="How the value changes in time. The app computes it and keeps the sensor up to date."
+                onChange={(fn) => {
+                  setDraft({})
+                  const rest = { ...(device.generators ?? {}) }
+                  if (fn === 'sine') rest[p.key] = defaultGenerator(p, params[p.key])
+                  else delete rest[p.key]
+                  onGenerators(rest)
+                }}
+              />
+            )
+            const functionBox = (
+              <div className="sensor-box">
+                <span className="sensor-box-title label-medium">
+                  <Icon name="function" className="sm" />
+                  Function
+                </span>
+                {select}
+              </div>
+            )
+            if (generator) {
+              const fields: { field: 'min' | 'max' | 'periodS'; label: string; unit: string; title: string }[] = [
+                { field: 'min', label: 'Min', unit: p.unit, title: `Lowest value of the wave, ${p.min} to ${p.max} ${p.unit}` },
+                { field: 'max', label: 'Max', unit: p.unit, title: `Highest value of the wave, ${p.min} to ${p.max} ${p.unit}` },
+                { field: 'periodS', label: 'Period', unit: 's', title: `Time of one whole wave, ${MIN_GENERATOR_PERIOD_S} to ${MAX_GENERATOR_PERIOD_S} s` }
+              ]
+              const texts = Object.fromEntries(fields.map((f) => [f.field, draft[`${p.key}.${f.field}`] ?? String(generator[f.field])]))
+              const typed: I2cParamGenerator = { fn: 'sine', min: num(texts.min), max: num(texts.max), periodS: num(texts.periodS) }
+              const ok = validGenerator(p, typed)
+              return (
+                <div key={p.key} className="sensor-input">
+                  <span className="title-small">{p.label}</span>
+                  {functionBox}
+                  <div className="sensor-box">
+                    <span className="sensor-box-title label-medium">
+                      <Icon name="tune" className="sm" />
+                      Values
+                    </span>
+                  {fields.map((f) => (
+                    <TextField
+                      key={f.field}
+                      label={f.label}
+                      mono
+                      value={texts[f.field]}
+                      invalid={!ok}
+                      fieldTitle={f.title}
+                      trailing={<span className="body-small muted">{f.unit}</span>}
+                      onChange={(v) => {
+                        setDraft({ ...draft, [`${p.key}.${f.field}`]: v })
+                        const next: I2cParamGenerator = { ...typed, [f.field]: num(v) }
+                        if (validGenerator(p, next)) onGenerators({ ...(device.generators ?? {}), [p.key]: next })
+                      }}
+                      onBlur={() => setDraft({})}
+                    />
+                  ))}
+                  <span className="body-small muted mono">
+                    {live ? `now ${now[p.key].toFixed(digits(p.step))} ${p.unit}` : 'stopped: the bridge is not connected'}
+                  </span>
+                  </div>
+                </div>
+              )
+            }
             return (
               <div key={p.key} className="sensor-input">
+                <span className="title-small">{p.label}</span>
+                {functionBox}
+                <div className="sensor-box">
+                <span className="sensor-box-title label-medium">
+                  <Icon name="tune" className="sm" />
+                  Value
+                </span>
                 <TextField
-                  label={p.label}
+                  label="Value"
                   mono
                   value={text}
                   invalid={!valid}
@@ -55,6 +156,7 @@ export function DeviceConditions({ device, type, memory, onParams, note }: Condi
                     onParams({ ...params, [p.key]: Number(e.target.value) })
                   }}
                 />
+                </div>
               </div>
             )
           })}
