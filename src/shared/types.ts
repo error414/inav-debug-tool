@@ -1,4 +1,5 @@
 import type { AdsbSimSettings, AdsbSimStatus, AdsbVehicleConfig } from './adsb'
+import type { I2cDeviceConfig, I2cMemorySnapshot, I2cSimSettings, I2cSimStatus, I2cTraceRecord } from './i2cDevices'
 
 /** Physical direction of the bytes on the wire. */
 export type Direction = 'toFc' | 'toCfg'
@@ -118,4 +119,18 @@ export interface MspDebugApi {
   adsbResetPositions(): Promise<AdsbSimStatus>
   adsbStatus(): Promise<AdsbSimStatus>
   onAdsbStatus(cb: (status: AdsbSimStatus) => void): () => void
+  /** Virtual I2C devices, simulated by the bridge (ESP32) wired to the flight controller's I2C bus. */
+  i2cStart(settings: I2cSimSettings, devices: I2cDeviceConfig[]): Promise<I2cSimStatus>
+  i2cStop(): Promise<I2cSimStatus>
+  /** Updates the simulated devices, also while the simulator is running. */
+  i2cSetDevices(devices: I2cDeviceConfig[]): Promise<I2cSimStatus>
+  i2cSetTrace(on: boolean): Promise<I2cSimStatus>
+  /** Writes memory of a simulated device; the flight controller never reads a half-written value. */
+  i2cWriteMemory(id: string, offset: number, data: Uint8Array): Promise<{ ok: boolean; error?: string }>
+  i2cStatus(): Promise<I2cSimStatus>
+  /** Latest copy of the memory of every simulated device. */
+  i2cMemory(): Promise<I2cMemorySnapshot[]>
+  onI2cStatus(cb: (status: I2cSimStatus) => void): () => void
+  onI2cMemory(cb: (snapshot: I2cMemorySnapshot) => void): () => void
+  onI2cTrace(cb: (records: I2cTraceRecord[]) => void): () => void
 }

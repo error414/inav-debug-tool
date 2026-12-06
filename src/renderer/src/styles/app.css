@@ -1114,3 +1114,64 @@ body {
 .form-grid .wide { grid-column: 1 / -1; }
 .wp-row { display: grid; grid-template-columns: 22px 1fr 1fr 32px; gap: 8px; align-items: center; margin-bottom: 8px; }
 .wp-row .field { width: 100%; }
+
+/* ---------- I2C device simulator ---------- */
+.i2c-main {
+  display: grid;
+  grid-template-columns: 310px minmax(0, 1fr) 400px;
+  gap: 12px;
+  min-height: 0;
+  padding: 0 12px 12px;
+}
+.oled-stage {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px 24px 24px;
+}
+/* The glass of the module with its dark border around the active area. */
+.oled-module {
+  position: relative;
+  width: min(100%, 880px);
+  padding: 3.2% 2.4%;
+  border-radius: var(--shape-sm);
+  background: #04060a;
+  box-shadow: 0 0 0 1px #2a2f38, var(--elevation-2);
+}
+.oled {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 2 / 1;
+  image-rendering: pixelated;
+}
+.oled-note {
+  position: absolute;
+  inset: auto 0 6px 0;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  color: #8b93a1;
+}
+.trace {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 12px 12px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.trace-line {
+  display: grid;
+  grid-template-columns: 76px 40px 14px minmax(0, 1fr);
+  gap: 8px;
+  white-space: nowrap;
+}
+.trace-line > :first-child { text-align: right; }
+.trace-line .trace-bytes { overflow: hidden; text-overflow: ellipsis; }
+.trace-line .trace-w { color: var(--md-sys-color-primary); }
+.trace-line .trace-r { color: var(--app-color-success); }
+.trace-line.nack { opacity: 0.6; }
+.trace-empty { padding: 24px 0; text-align: center; font-family: var(--font); }

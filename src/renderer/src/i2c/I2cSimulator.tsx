@@ -1,0 +1,542 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { BRIDGE_DEFAULT_BAUD, MAX_DELAY_US, MAX_SDA_DELAY_NS, type I2cTiming } from '@shared/i2cBridge'
+import {
+  deviceType,
+  hexAddress,
+  I2C_DEVICE_TYPES,
+  idleI2cStatus,
+  newI2cDevice,
+  SSD1306_RAM_SIZE,
+  validateDevices,
+  type I2cDeviceConfig,
+  type I2cDeviceType,
+  type I2cMemorySnapshot,
+  type I2cSimSettings,
+  type I2cSimStatus,
+  type I2cTraceRecord
+} from '@shared/i2cDevices'
+import { decodeSsd1306State } from '@shared/ssd1306'
+import type { PortInfo } from '@shared/types'
+import { LeaveDialog } from '../components/LeaveDialog'
+import { Button, cx, FilterChip, Icon, IconButton, Menu, Segmented, SelectField, Snackbar, Switch, Tabs, TextField, type MenuProps } from '../components/ui'
+import { usePersistentState } from '../store/hooks'
+import { Ssd1306Display, Ssd1306StateList, type OledColour } from './Ssd1306View'
+
+interface LinkSettings {
+  kind: 'serial' | 'tcp'
+  serialPath: string
+  baudRate: string
+  host: string
+  port: string
+  trace: boolean
+}
+
+const defaultLink: LinkSettings = { kind: 'serial', serialPath: '', baudRate: String(BRIDGE_DEFAULT_BAUD), host: '127.0.0.1', port: '5770', trace: false }
+
+const BAUD_RATES = ['115200', '230400', '460800', '921600', '1000000', '1500000', '2000000', '3000000']
+const TRACE_KEEP = 400
+const TRACE_BYTES_SHOWN = 24
+const validPort = (text: string): boolean => /^\d+$/.test(text) && Number(text) > 0 && Number(text) < 65536
+const cleanError = (e: unknown): string => (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+
+function toSimSettings(s: LinkSettings): I2cSimSettings | string {
+  if (s.kind === 'serial') {
+    if (!s.serialPath) return 'Select the serial port of the ESP32 bridge'
+    return { link: { kind: 'serial', path: s.serialPath, baudRate: Number(s.baudRate) || BRIDGE_DEFAULT_BAUD }, trace: s.trace }
+  }
+  if (!s.host.trim() || !validPort(s.port)) return 'Enter the host and port of the bridge simulator'
+  return { link: { kind: 'tcp', host: s.host.trim(), port: Number(s.port) }, trace: s.trace }
+}
+
+interface TimingFieldDef {
+  key: keyof I2cTiming
+  label: string
+  unit: string
+  max: number
+  title: string
+}
+
+const TIMING_FIELDS: TimingFieldDef[] = [
+  { key: 'powerOnUs', label: 'Power-on delay', unit: 'µs', max: MAX_DELAY_US, title: 'After the device is switched on it does not acknowledge its address for this long.' },
+  { key: 'busyAfterWriteUs', label: 'Busy after write', unit: 'µs', max: MAX_DELAY_US, title: 'After a write the device does not acknowledge its address for this long, like an EEPROM during its write cycle or a sensor during a conversion.' },
+  { key: 'addrStretchUs', label: 'Stretch on address', unit: 'µs', max: MAX_DELAY_US, title: 'The device holds SCL low for this long before it acknowledges its address.' },
+  { key: 'writeStretchUs', label: 'Stretch per written byte', unit: 'µs', max: MAX_DELAY_US, title: 'The device holds SCL low for this long before it acknowledges each byte written to it.' },
+  { key: 'readStretchUs', label: 'Stretch per read byte', unit: 'µs', max: MAX_DELAY_US, title: 'The device holds SCL low for this long before each byte it sends.' },
+  { key: 'sdaDelayNs', label: 'SDA output delay', unit: 'ns', max: MAX_SDA_DELAY_NS, title: 'Time from the falling edge of SCL to the change of SDA (tVD;DAT / tVD;ACK). The bridge adds its own reaction time on top.' }
+]
+
+function TimingEditor({ device, type, onChange }: { device: I2cDeviceConfig; type: I2cDeviceType; onChange: (timing: I2cTiming) => void }): ReactNode {
+  // Text being typed; the device only gets values that are valid.
+  const [draft, setDraft] = useState<Record<string, string>>({})
+  const isDefault = JSON.stringify(device.timing) === JSON.stringify(type.timing)
+  return (
+    <>
+      <div className="form-grid">
+        {TIMING_FIELDS.map((f) => {
+          const text = draft[f.key] ?? String(device.timing[f.key])
+          const valid = /^\d+$/.test(text.trim()) && Number(text) <= f.max
+          return (
+            <TextField
+              key={f.key}
+              label={f.label}
+              mono
+              value={text}
+              invalid={!valid}
+              fieldTitle={f.title}
+              trailing={<span className="body-small muted">{f.unit}</span>}
+              onChange={(v) => {
+                setDraft({ ...draft, [f.key]: v })
+                if (/^\d+$/.test(v.trim()) && Number(v) <= f.max) onChange({ ...device.timing, [f.key]: Number(v) })
+              }}
+              onBlur={() => setDraft({})}
+            />
+          )
+        })}
+      </div>
+      <div className="row" style={{ marginTop: 12 }}>
+        <span className="body-small muted grow">Changes apply immediately, between two bus transactions.</span>
+        <Button
+          variant="text"
+          dense
+          icon="restart_alt"
+          disabled={isDefault}
+          onClick={() => {
+            setDraft({})
+            onChange({ ...type.timing })
+          }}
+        >
+          Datasheet values
+        </Button>
+      </div>
+    </>
+  )
+}
+
+function TraceLine({ record, first }: { record: I2cTraceRecord; first: number }): ReactNode {
+  const shown = record.bytes.slice(0, TRACE_BYTES_SHOWN)
+  const more = record.bytes.length - shown.length
+  return (
+    <div className={cx('trace-line', !record.acked && 'nack', record.end === 'timeout' && 'timeout')}>
+      <span className="muted">{((record.timeUs - first) / 1000).toFixed(3)}</span>
+      <span>{hexAddress(record.address)}</span>
+      <span className={record.read ? 'trace-r' : 'trace-w'}>{record.read ? 'R' : 'W'}</span>
+      <span className="trace-bytes">
+        {!record.acked ? (
+          <span className="muted">no answer</span>
+        ) : (
+          <>
+            {shown.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ')}
+            {more > 0 && <span className="muted"> … +{more}</span>}
+            {record.acked && record.bytes.length === 0 && <span className="muted">no data</span>}
+          </>
+        )}
+        {record.end === 'restart' && <span className="muted"> · Sr</span>}
+        {record.end === 'timeout' && <span className="error-text"> · bus stalled</span>}
+      </span>
+    </div>
+  )
+}
+
+interface Props {
+  themeButton: ReactNode
+  onBack: () => void
+}
+
+type SideTab = 'device' | 'state' | 'bus'
+
+/** Virtual I2C devices: an ESP32 on the flight controller's I2C bus answers as the devices configured here. */
+export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
+  const [link, setLink] = usePersistentState('i2c.link', defaultLink)
+  const [devices, setDevices] = usePersistentState<I2cDeviceConfig[]>('i2c.devices', [])
+  const [look, setLook] = usePersistentState<{ colour: OledColour; grid: boolean }>('i2c.look', { colour: 'white', grid: true })
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [status, setStatus] = useState<I2cSimStatus>(idleI2cStatus)
+  const [memory, setMemory] = useState<Record<string, I2cMemorySnapshot>>({})
+  const [trace, setTrace] = useState<I2cTraceRecord[]>([])
+  const [ports, setPorts] = useState<PortInfo[]>([])
+  const [busy, setBusy] = useState(false)
+  const [snack, setSnack] = useState<string | null>(null)
+  const [menu, setMenu] = useState<MenuProps | null>(null)
+  const [leaving, setLeaving] = useState(false)
+  const [tab, setTab] = useState<SideTab>('device')
+  const lastError = useRef<string | null>(null)
+  const traceEnd = useRef<HTMLDivElement>(null)
+
+  const notify = useCallback((message: string) => setSnack(message), [])
+  const closeSnack = useCallback(() => setSnack(null), [])
+  const running = status.running
+  const setL = <K extends keyof LinkSettings>(key: K, value: LinkSettings[K]): void => setLink({ ...link, [key]: value })
+  const selected = devices.find((d) => d.id === selectedId) ?? devices[0] ?? null
+  const selectedType = selected ? deviceType(selected.type) : undefined
+  const problem = useMemo(() => validateDevices(devices), [devices])
+
+  const refreshPorts = useCallback(async () => {
+    try {
+      setPorts(await window.mspDebug.listPorts())
+    } catch {
+      setPorts([])
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshPorts()
+    const offStatus = window.mspDebug.onI2cStatus(setStatus)
+    const offMemory = window.mspDebug.onI2cMemory((snapshot) => setMemory((prev) => ({ ...prev, [snapshot.id]: snapshot })))
+    const offTrace = window.mspDebug.onI2cTrace((records) => setTrace((prev) => [...prev, ...records].slice(-TRACE_KEEP)))
+    void window.mspDebug.i2cStatus().then(setStatus)
+    // Coming back to a simulator that kept running: show what the devices hold right now.
+    void window.mspDebug.i2cMemory().then((snapshots) => setMemory((prev) => ({ ...Object.fromEntries(snapshots.map((s) => [s.id, s])), ...prev })))
+    return () => {
+      offStatus()
+      offMemory()
+      offTrace()
+    }
+  }, [refreshPorts])
+
+  useEffect(() => {
+    if (!link.serialPath && ports.length > 0) setLink({ ...link, serialPath: ports[0].path })
+  }, [ports, link, setLink])
+
+  // The bridge always simulates the devices as currently edited.
+  useEffect(() => {
+    void window.mspDebug.i2cSetDevices(devices).then(setStatus)
+  }, [devices])
+
+  useEffect(() => {
+    if (status.error && status.error !== lastError.current && running) notify(status.error)
+    lastError.current = status.error
+  }, [status.error, running, notify])
+
+  // A picture from the previous session says nothing about the bus now.
+  useEffect(() => {
+    if (!status.ready) setMemory({})
+  }, [status.ready])
+
+  useEffect(() => {
+    if (tab === 'bus') traceEnd.current?.scrollIntoView({ block: 'end' })
+  }, [trace, tab])
+
+  const updateDevice = (next: I2cDeviceConfig): void => setDevices(devices.map((d) => (d.id === next.id ? next : d)))
+
+  const addDevice = (type: I2cDeviceType): void => {
+    const device = newI2cDevice(
+      type,
+      devices.map((d) => d.address)
+    )
+    setDevices([...devices, device])
+    setSelectedId(device.id)
+  }
+
+  const start = async (): Promise<void> => {
+    const settings = toSimSettings(link)
+    if (typeof settings === 'string') return notify(settings)
+    if (problem) return notify(problem)
+    setBusy(true)
+    setTrace([])
+    try {
+      setStatus(await window.mspDebug.i2cStart(settings, devices))
+    } catch (e) {
+      notify(`Could not start: ${cleanError(e)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const stop = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      setStatus(await window.mspDebug.i2cStop())
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const setTraceOn = (on: boolean): void => {
+    setL('trace', on)
+    void window.mspDebug.i2cSetTrace(on)
+  }
+
+  const clearDisplayRam = async (id: string): Promise<void> => {
+    const res = await window.mspDebug.i2cWriteMemory(id, 0, new Uint8Array(SSD1306_RAM_SIZE))
+    if (!res.ok) notify(`Could not write the display RAM: ${res.error ?? 'unknown error'}`)
+  }
+
+  const portOptions = [
+    ...(ports.length === 0 && !link.serialPath ? [{ value: '', label: 'No serial ports found' }] : []),
+    ...(link.serialPath && !ports.some((p) => p.path === link.serialPath) ? [{ value: link.serialPath, label: `${link.serialPath} (not present)` }] : []),
+    ...ports.map((p) => ({ value: p.path, label: p.label }))
+  ]
+
+  const bridge = status.bridge
+  const linkDot = status.ready ? 'ok' : status.link === 'off' ? '' : 'warn'
+  const linkText = status.ready ? 'ready' : status.link === 'off' ? 'offline' : status.link === 'open' ? 'looking for the bridge' : status.link
+  const selectedStatus = selected ? status.devices.find((d) => d.id === selected.id) : undefined
+  const selectedMemory = selected ? (memory[selected.id]?.data ?? null) : null
+  const ssdState = useMemo(() => (selected?.type === 'ssd1306' && selectedMemory ? decodeSsd1306State(selectedMemory) : null), [selected?.type, selectedMemory])
+  const traceStart = trace[0]?.timeUs ?? 0
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <IconButton icon="arrow_back" label="Back to the simulators" onClick={() => (running ? setLeaving(true) : onBack())} />
+        <div className="brand">
+          <Icon name="lan" />
+          <span className="title-large">I2C device simulator</span>
+        </div>
+        <span className="chip static" title={status.error ?? 'Link to the ESP32 that plays the I2C devices'}>
+          <span className={cx('dot', linkDot)} />
+          <Icon name="developer_board" className="sm" />
+          Bridge · {linkText}
+        </span>
+        {bridge && (
+          <span className="chip static mono" title="What the bridge reported about itself">
+            {bridge.chip === 1 ? `ESP32 ${bridge.cpuMhz} MHz · SDA ${bridge.sdaPin} · SCL ${bridge.sclPin}` : 'PC simulator'} · fw {bridge.firmware}
+          </span>
+        )}
+        {status.bus && (
+          <span className="chip static mono" title="START conditions seen on the bus · addresses no simulated device answered · transactions abandoned because the bus stalled">
+            {status.bus.starts} starts · {status.bus.addrNacks} unanswered{status.bus.timeouts > 0 ? ` · ${status.bus.timeouts} stalled` : ''}
+          </span>
+        )}
+        <span className="spacer" />
+        {themeButton}
+      </header>
+
+      <div className="connbar">
+        <div className="connbar-fields">
+          <div className="group">
+            <span className="group-title label-large">
+              <Icon name="developer_board" />
+              Bridge
+            </span>
+            <Segmented
+              dense
+              disabled={running}
+              value={link.kind}
+              onChange={(v) => setL('kind', v)}
+              options={[
+                { value: 'serial', label: 'Serial', title: 'ESP32 flashed with the firmware from the firmware folder, connected over USB' },
+                { value: 'tcp', label: 'TCP', title: 'The PC build of the bridge firmware (firmware/host/tcp-bridge.mjs), for trying things without hardware' }
+              ]}
+            />
+            {link.kind === 'serial' ? (
+              <>
+                <SelectField label="Port" value={link.serialPath} onChange={(v) => setL('serialPath', v)} options={portOptions} disabled={running} style={{ width: 220 }} />
+                <IconButton icon="refresh" label="Rescan serial ports" size="sm" onClick={() => void refreshPorts()} disabled={running} />
+                <SelectField
+                  label="Baud rate"
+                  value={link.baudRate}
+                  onChange={(v) => setL('baudRate', v)}
+                  options={BAUD_RATES.map((b) => ({ value: b, label: b }))}
+                  disabled={running}
+                  style={{ width: 116 }}
+                  title="Must match BRIDGE_BAUD in firmware/platformio.ini (921600 unless changed)"
+                />
+              </>
+            ) : (
+              <>
+                <TextField label="Host" value={link.host} onChange={(v) => setL('host', v)} disabled={running} style={{ width: 150 }} />
+                <TextField label="Port" value={link.port} onChange={(v) => setL('port', v)} disabled={running} invalid={!validPort(link.port)} style={{ width: 80 }} />
+              </>
+            )}
+          </div>
+          <div className="group body-small muted" style={{ maxWidth: 420 }}>
+            App → USB → ESP32 → I2C → flight controller. The ESP32 answers on the bus by itself; the app describes the devices and mirrors their memory.
+          </div>
+        </div>
+        {running ? (
+          <Button variant="danger" icon="stop" onClick={() => void stop()} disabled={busy}>
+            Stop
+          </Button>
+        ) : (
+          <Button variant="success" icon="play_arrow" onClick={() => void start()} disabled={busy}>
+            Start
+          </Button>
+        )}
+      </div>
+
+      <main className="i2c-main">
+        <section className="pane">
+          <div className="pane-head">
+            <span className="title-medium grow">Devices · {devices.length}</span>
+            <Button
+              variant="tonal"
+              dense
+              icon="add"
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect()
+                setMenu({
+                  x: r.left,
+                  y: r.bottom + 4,
+                  onClose: () => setMenu(null),
+                  items: [{ header: 'Put a device on the simulated bus' }, ...I2C_DEVICE_TYPES.map((t) => ({ label: t.name, icon: t.icon, onClick: () => addDevice(t) }))]
+                })
+              }}
+            >
+              Add
+            </Button>
+          </div>
+          <div className="ac-list">
+            {devices.map((d) => {
+              const type = deviceType(d.type)
+              const live = status.devices.find((s) => s.id === d.id)
+              return (
+                <div key={d.id} role="button" tabIndex={0} className={cx('ac-item state', d.id === selected?.id && 'selected', !d.online && 'off')} onClick={() => setSelectedId(d.id)} onKeyDown={(e) => e.key === 'Enter' && setSelectedId(d.id)}>
+                  <Icon name={type?.icon ?? 'memory'} />
+                  <div className="ac-text">
+                    <div className="label-large">{type?.name ?? d.type}</div>
+                    <div className="body-small muted mono">address {hexAddress(d.address)}</div>
+                    <div className="body-small muted">{live ? `${live.transactions} transactions${live.busyNacks ? ` · ${live.busyNacks} refused while busy` : ''}` : running ? 'not on the bus yet' : 'simulator stopped'}</div>
+                  </div>
+                  <span onClick={(e) => e.stopPropagation()} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <Switch checked={d.online} onChange={(online) => updateDevice({ ...d, online })} title={d.online ? 'Answers on the bus' : 'Unplugged: the address is not acknowledged'} />
+                    <IconButton icon="delete" label="Remove this device" size="sm" tone="error" onClick={() => setDevices(devices.filter((x) => x.id !== d.id))} />
+                  </span>
+                </div>
+              )
+            })}
+            {devices.length === 0 && (
+              <div className="body-medium muted" style={{ padding: '24px 12px', textAlign: 'center' }}>
+                No devices yet. Press <b>Add</b> and pick what the ESP32 should pretend to be.
+              </div>
+            )}
+          </div>
+          {problem && (
+            <div className="notice error body-small" style={{ margin: '0 12px 12px' }}>
+              <Icon name="error" className="sm" />
+              {problem}
+            </div>
+          )}
+        </section>
+
+        <section className="pane" style={{ position: 'relative' }}>
+          {selected && selectedType ? (
+            <>
+              <div className="pane-head">
+                <Icon name={selectedType.icon} />
+                <span className="title-medium grow">
+                  {selectedType.name} <span className="muted mono">@ {hexAddress(selected.address)}</span>
+                </span>
+                {selected.type === 'ssd1306' && (
+                  <>
+                    <Segmented
+                      dense
+                      value={look.colour}
+                      onChange={(colour) => setLook({ ...look, colour })}
+                      options={[
+                        { value: 'white', label: 'White' },
+                        { value: 'blue', label: 'Blue' },
+                        { value: 'yellowBlue', label: 'Yellow / blue', title: 'Two-colour module: the top 16 rows are yellow' }
+                      ]}
+                    />
+                    <FilterChip dense icon="grid_on" label="Pixel grid" selected={look.grid} onClick={() => setLook({ ...look, grid: !look.grid })} />
+                    <IconButton icon="ink_eraser" label="Clear the display RAM from the app (the flight controller does not notice)" size="sm" tone="warning" disabled={!selectedStatus} onClick={() => void clearDisplayRam(selected.id)} />
+                  </>
+                )}
+              </div>
+              {selected.type === 'ssd1306' && <Ssd1306Display memory={selectedMemory} colour={look.colour} grid={look.grid} />}
+              <div className="statusline body-small mono">
+                {selectedStatus ? (
+                  <>
+                    <span>{selectedStatus.online ? 'on the bus' : 'unplugged'}</span>
+                    <span>{selectedStatus.transactions} transactions</span>
+                    <span>{selectedStatus.bytesWritten} bytes written</span>
+                    <span>{selectedStatus.bytesRead} bytes read</span>
+                    <span className="grow" />
+                    <span title="Generation of the device memory: changes with every transaction that writes it">memory #{selectedStatus.seq >>> 1}</span>
+                  </>
+                ) : (
+                  <span>{running ? 'Waiting for the bridge…' : 'Press Start to put the device on the bus.'}</span>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="empty">
+              <Icon name="lan" />
+              <span className="title-medium">No device on the simulated bus</span>
+              <span className="body-medium">Add a device, connect the ESP32 bridge to the I2C pads of the flight controller and press Start.</span>
+            </div>
+          )}
+        </section>
+
+        <section className="pane">
+          <Tabs
+            value={tab}
+            onChange={setTab}
+            tabs={[
+              { value: 'device', label: 'Device', icon: 'tune' },
+              { value: 'state', label: 'State', icon: 'data_object' },
+              { value: 'bus', label: 'Bus log', icon: 'receipt_long' }
+            ]}
+          />
+          {tab === 'device' && (
+            <div className="panel-scroll">
+              {selected && selectedType ? (
+                <>
+                  <div className="section">
+                    <h3>Device</h3>
+                    <p className="body-medium muted" style={{ margin: '0 0 12px' }}>
+                      {selectedType.description}
+                    </p>
+                    <SelectField
+                      label="I2C address"
+                      value={String(selected.address)}
+                      onChange={(v) => updateDevice({ ...selected, address: Number(v) })}
+                      options={selectedType.addresses.map((a) => ({ value: String(a), label: `${hexAddress(a)} (7-bit) · ${hexAddress(a << 1)} / ${hexAddress((a << 1) | 1)} on the wire` }))}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="section">
+                    <h3>Timing</h3>
+                    <TimingEditor key={selected.id} device={selected} type={selectedType} onChange={(timing) => updateDevice({ ...selected, timing })} />
+                  </div>
+                </>
+              ) : (
+                <div className="empty">
+                  <Icon name="tune" />
+                  <span className="body-medium">Select a device to set its address and timing.</span>
+                </div>
+              )}
+            </div>
+          )}
+          {tab === 'state' && (
+            <div className="panel-scroll">
+              {ssdState ? (
+                <div className="section">
+                  <h3>Controller state</h3>
+                  <Ssd1306StateList state={ssdState} />
+                </div>
+              ) : (
+                <div className="empty">
+                  <Icon name="data_object" />
+                  <span className="body-medium">{running ? 'Nothing received from the bridge yet.' : 'The state of the device appears here while the simulator runs.'}</span>
+                </div>
+              )}
+            </div>
+          )}
+          {tab === 'bus' && (
+            <>
+              <div className="pane-head" style={{ paddingTop: 8 }}>
+                <Switch checked={link.trace} onChange={setTraceOn} label="Record transactions" title="The bridge reports every START, byte and STOP it sees, also for addresses it does not simulate. It never slows the bus down; when the UART cannot keep up, records are dropped." />
+                <span className="grow" />
+                {status.bus && status.bus.traceDropped > 0 && <span className="body-small error-text">{status.bus.traceDropped} entries dropped</span>}
+                <IconButton icon="delete_sweep" label="Clear the log" size="sm" disabled={trace.length === 0} onClick={() => setTrace([])} />
+              </div>
+              <div className="trace mono selectable">
+                {trace.map((r) => (
+                  <TraceLine key={r.id} record={r} first={traceStart} />
+                ))}
+                {trace.length === 0 && <div className="body-medium muted trace-empty">{link.trace ? (running ? 'No transactions on the bus.' : 'Start the simulator to see the bus.') : 'Recording is off.'}</div>}
+                <div ref={traceEnd} />
+              </div>
+            </>
+          )}
+        </section>
+      </main>
+
+      {menu && <Menu {...menu} />}
+      {leaving && <LeaveDialog what="The I2C bridge" onCancel={() => setLeaving(false)} onKeep={onBack} onDisconnect={() => void window.mspDebug.i2cStop().then(onBack)} />}
+      {snack && <Snackbar message={snack} onClose={closeSnack} />}
+    </div>
+  )
+}

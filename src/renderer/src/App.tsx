@@ -1,13 +1,14 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { AdsbSimulator } from './adsb/AdsbSimulator'
 import { Icon, IconButton } from './components/ui'
+import { I2cSimulator } from './i2c/I2cSimulator'
 import { DebugLogScreen } from './DebugLogScreen'
 import { MspPassthrough } from './MspPassthrough'
 import { usePersistentState } from './store/hooks'
 import { debugStore, logStore } from './store/logStore'
 import { applyTheme, type ThemeMode } from './styles/theme'
 
-type Screen = 'home' | 'msp' | 'debug' | 'simulators' | 'adsb'
+type Screen = 'home' | 'msp' | 'debug' | 'simulators' | 'adsb' | 'i2c'
 
 interface Choice {
   icon: string
@@ -53,6 +54,7 @@ export function App(): ReactNode {
   if (screen === 'msp') return <MspPassthrough theme={theme} onToggleTheme={toggleTheme} onHome={() => setScreen('home')} />
   if (screen === 'debug') return <DebugLogScreen themeButton={themeButton} onBack={() => setScreen('home')} />
   if (screen === 'adsb') return <AdsbSimulator theme={theme} themeButton={themeButton} onBack={() => setScreen('simulators')} />
+  if (screen === 'i2c') return <I2cSimulator themeButton={themeButton} onBack={() => setScreen('simulators')} />
 
   return (
     <div className="app shell">
@@ -67,13 +69,16 @@ export function App(): ReactNode {
           choices={[
             { icon: 'swap_horiz', tone: 'primary', title: 'MSP pass-through', text: 'Sit between the configurator and the flight controller and watch every MSP message.', onClick: () => setScreen('msp') },
             { icon: 'terminal', tone: 'warning', title: 'Debug log', text: 'Connect to the flight controller and read the firmware log it sends as MSP_DEBUGMSG.', onClick: () => setScreen('debug') },
-            { icon: 'developer_board', tone: 'tertiary', title: 'Device simulator', text: 'Pretend to be a peripheral connected to a flight controller UART.', onClick: () => setScreen('simulators') }
+            { icon: 'developer_board', tone: 'tertiary', title: 'Device simulator', text: 'Pretend to be a peripheral connected to a flight controller UART or I2C bus.', onClick: () => setScreen('simulators') }
           ]}
         />
       ) : (
         <Chooser
           title="Device simulator"
-          choices={[{ icon: 'flight', tone: 'success', title: 'ADS-B receiver', text: 'Simulated air traffic sent to the flight controller as MAVLink ADSB_VEHICLE messages.', onClick: () => setScreen('adsb') }]}
+          choices={[
+            { icon: 'flight', tone: 'success', title: 'ADS-B receiver', text: 'Simulated air traffic sent to the flight controller as MAVLink ADSB_VEHICLE messages.', onClick: () => setScreen('adsb') },
+            { icon: 'lan', tone: 'primary', title: 'I2C devices', text: 'An ESP32 on the I2C bus of the flight controller answers as virtual devices, starting with an SSD1306 display.', onClick: () => setScreen('i2c') }
+          ]}
         />
       )}
     </div>

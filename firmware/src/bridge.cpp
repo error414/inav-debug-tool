@@ -1,0 +1,383 @@
+#include "bridge.h"
+#include <new>
+#include <string.h>
+
+namespace bridge {
+
+namespace {
+
+inline uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
+inline uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+inline void wr16(uint8_t* p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+}
+inline void wr32(uint8_t* p, uint32_t v) {
+  wr16(p, v);
+  wr16(p + 2, v >> 16);
+}
+
+/** Longest configurable delay; keeps the tick arithmetic far away from overflow. */
+constexpr uint32_t MAX_DELAY_US = 10000000;
+constexpr uint32_t TIMING_BYTES = 24;
+constexpr uint32_t TRACE_PER_FRAME = 256;
+/**
+ * Largest memory write applied in one piece. The I2C core copies it between two polls of the bus, so it has to
+ * stay well below the time between a START condition and the first clock edge (0.6 us at 400 kHz).
+ */
+constexpr uint32_t MAX_ATOMIC_WRITE = 64;
+
+}  // namespace
+
+/** CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF). */
+uint16_t crc16(const uint8_t* data, size_t len, uint16_t crc) {
+  for (size_t i = 0; i < len; i++) {
+    crc ^= (uint16_t)data[i] << 8;
+    for (int b = 0; b < 8; b++) crc = (crc & 0x8000) ? (uint16_t)(crc << 1) ^ 0x1021 : (uint16_t)(crc << 1);
+  }
+  return crc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// framing
+// ---------------------------------------------------------------------------------------------------------------
+
+void Bridge::feed(const uint8_t* data, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    const uint8_t b = data[i];
+    switch (rxState_) {
+      case 0:
+        if (b == SYNC1) rxState_ = 1;
+        break;
+      case 1:
+        rxState_ = b == SYNC2 ? 2 : b == SYNC1 ? 1 : 0;
+        rxPos_ = 0;
+        break;
+      case 2:  // cmd, seq, len
+        rxHead_[rxPos_++] = b;
+        if (rxPos_ == 4) {
+          rxLen_ = rd16(rxHead_ + 2);
+          rxPos_ = 0;
+          if (rxLen_ > MAX_PAYLOAD) rxState_ = 0;
+          else rxState_ = rxLen_ ? 3 : 4;
+        }
+        break;
+      case 3:
+        rx_[rxPos_++] = b;
+        if (rxPos_ == rxLen_) {
+          rxPos_ = 0;
+          rxState_ = 4;
+        }
+        break;
+      case 4:
+        rxCrc_[rxPos_++] = b;
+        if (rxPos_ == 2) {
+          rxState_ = 0;
+          const uint16_t crc = crc16(rx_, rxLen_, crc16(rxHead_, 4));
+          if (crc == rd16(rxCrc_)) handle(rxHead_[0], rxHead_[1], rx_, rxLen_);
+        }
+        break;
+    }
+  }
+}
+
+/** Sends tx_[6 .. 6 + len) as the payload. */
+void Bridge::send(uint8_t cmd, uint8_t seq, uint32_t len) {
+  tx_[0] = SYNC1;
+  tx_[1] = SYNC2;
+  tx_[2] = cmd;
+  tx_[3] = seq;
+  wr16(tx_ + 4, len);
+  wr16(tx_ + 6 + len, crc16(tx_ + 2, 4 + len));
+  pf_.write(tx_, 8 + len);
+}
+
+/** Response: status byte followed by `dataLen` bytes already placed at tx_ + 7. */
+void Bridge::reply(uint8_t cmd, uint8_t seq, Status st, uint32_t dataLen) {
+  tx_[6] = st;
+  send(cmd | RESPONSE, seq, 1 + dataLen);
+}
+
+void Bridge::poll() {
+  if (!engine_.traceOn()) return;
+  uint32_t entries[TRACE_PER_FRAME];
+  const uint32_t n = engine_.readTrace(entries, TRACE_PER_FRAME);
+  if (!n) return;
+  wr32(tx_ + 6, engine_.traceDropped());
+  for (uint32_t i = 0; i < n; i++) wr32(tx_ + 10 + 4 * i, entries[i]);
+  send(EVT_TRACE, evtSeq_++, 4 + 4 * n);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// devices
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Runs `op` on the I2C core, between two bus transactions. False when the bus never went idle. */
+bool Bridge::exec(Op& op, uint32_t timeoutMs) {
+  engine_.post(&op);
+  const uint32_t t0 = pf_.millis();
+  for (;;) {
+    if (engine_.done()) return true;
+    if ((uint32_t)(pf_.millis() - t0) > timeoutMs) {
+      if (engine_.cancel()) return false;
+      // The I2C core picked it up at the last moment and finishes within microseconds.
+      while (!engine_.done()) pf_.relax();
+      return true;
+    }
+    pf_.relax();
+  }
+}
+
+Device* Bridge::find(uint8_t addr) const {
+  for (Device* d : devices_)
+    if (d && d->addr == addr) return d;
+  return nullptr;
+}
+
+void Bridge::destroy(Device* d) {
+  delete[] d->mem;
+  delete[] d->wmask;
+  delete d;
+}
+
+bool Bridge::removeAll() {
+  for (Device*& d : devices_) {
+    if (!d) continue;
+    Op op;
+    op.type = OP_INSTALL;
+    op.addr = d->addr;
+    if (!exec(op)) return false;
+    destroy(d);
+    d = nullptr;
+  }
+  return true;
+}
+
+/** addrStretch, writeStretch, readStretch, busyAfterWrite, powerOn in microseconds, sdaDelay in nanoseconds. */
+bool Bridge::readTiming(const uint8_t* p, Timing& t) {
+  const uint32_t us[5] = {rd32(p), rd32(p + 4), rd32(p + 8), rd32(p + 12), rd32(p + 16)};
+  const uint32_t sdaNs = rd32(p + 20);
+  for (uint32_t v : us)
+    if (v > MAX_DELAY_US) return false;
+  if (sdaNs > 100000) return false;
+  t.addrStretch = us[0] * hal::TICKS_PER_US;
+  t.writeStretch = us[1] * hal::TICKS_PER_US;
+  t.readStretch = us[2] * hal::TICKS_PER_US;
+  t.busyAfterWrite = (uint64_t)us[3] * hal::TICKS_PER_US;
+  t.powerOn = (uint64_t)us[4] * hal::TICKS_PER_US;
+  t.sdaDelay = (uint32_t)((uint64_t)sdaNs * hal::TICKS_PER_US / 1000);
+  return true;
+}
+
+void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
+  uint8_t* out = tx_ + 7;
+
+  switch (cmd) {
+    case CMD_HELLO: {
+      out[0] = PROTOCOL_VERSION;
+      out[1] = FW_MAJOR;
+      out[2] = FW_MINOR;
+      out[3] = pf_.chip;
+      wr16(out + 4, pf_.cpuMhz);
+      out[6] = pf_.sdaPin;
+      out[7] = pf_.sclPin;
+      wr16(out + 8, MAX_PAYLOAD);
+      wr16(out + 10, MAX_MEM);
+      out[12] = MAX_DEVICES;
+      out[13] = KIND_COUNT;
+      wr32(out + 14, pf_.baud);
+      wr32(out + 18, hal::TICKS_PER_US);
+      wr16(out + 22, MAX_ATOMIC_WRITE);
+      return reply(cmd, seq, ST_OK, 24);
+    }
+
+    case CMD_RESET: {
+      engine_.setTrace(false);
+      if (!removeAll()) return reply(cmd, seq, ST_BUSY);
+      uint32_t scratch[64];
+      while (engine_.readTrace(scratch, 64)) {
+      }
+      return reply(cmd, seq, ST_OK);
+    }
+
+    case CMD_GET_STATS: {
+      wr32(out, engine_.starts);
+      wr32(out + 4, engine_.addrNacks);
+      wr32(out + 8, engine_.timeouts);
+      wr32(out + 12, engine_.traceDropped());
+      wr32(out + 16, pf_.millis());
+      out[20] = engine_.traceOn();
+      uint32_t n = 0;
+      uint8_t* q = out + 22;
+      for (Device* d : devices_) {
+        if (!d) continue;
+        q[0] = d->addr;
+        q[1] = d->online;
+        wr32(q + 2, d->seq.load(std::memory_order_acquire));
+        wr32(q + 6, d->transactions);
+        wr32(q + 10, d->bytesWritten);
+        wr32(q + 14, d->bytesRead);
+        wr32(q + 18, d->busyNacks);
+        q += 22;
+        n++;
+      }
+      out[21] = (uint8_t)n;
+      return reply(cmd, seq, ST_OK, 22 + 22 * n);
+    }
+
+    case CMD_TRACE: {
+      if (len != 1) return reply(cmd, seq, ST_BAD_ARG);
+      engine_.setTrace(p[0] != 0);
+      return reply(cmd, seq, ST_OK);
+    }
+
+    case CMD_DEV_ADD: {
+      // addr, kind, regAddrBytes, flags, memSize u16, timing
+      if (len != 6 + TIMING_BYTES) return reply(cmd, seq, ST_BAD_ARG);
+      const uint8_t addr = p[0], kind = p[1];
+      const uint32_t memSize = kind == KIND_SSD1306 ? SSD1306_MEM : rd16(p + 4);
+      // 0x00-0x07 and 0x78-0x7F are reserved by the I2C specification.
+      if (addr < 0x08 || addr > 0x77 || kind >= KIND_COUNT || p[2] > 2 || memSize == 0 || memSize > MAX_MEM) return reply(cmd, seq, ST_BAD_ARG);
+      Timing timing;
+      if (!readTiming(p + 6, timing)) return reply(cmd, seq, ST_BAD_ARG);
+      if (find(addr)) return reply(cmd, seq, ST_EXISTS);
+      Device** slot = nullptr;
+      for (Device*& d : devices_)
+        if (!d) {
+          slot = &d;
+          break;
+        }
+      if (!slot) return reply(cmd, seq, ST_NO_MEM);
+
+      Device* d = new (std::nothrow) Device();
+      if (d) {
+        d->mem = new (std::nothrow) uint8_t[memSize];
+        d->wmask = new (std::nothrow) uint8_t[memSize];
+      }
+      if (!d || !d->mem || !d->wmask) {
+        if (d) destroy(d);
+        return reply(cmd, seq, ST_NO_MEM);
+      }
+      d->addr = addr;
+      d->kind = kind;
+      d->regAddrBytes = p[2];
+      d->flags = p[3];
+      d->memSize = memSize;
+      d->timing = timing;
+      memset(d->wmask, 0xFF, memSize);
+      if (kind == KIND_SSD1306) ssd1306Reset(d->mem);
+      else memset(d->mem, 0, memSize);
+
+      Op op;
+      op.type = OP_INSTALL;
+      op.addr = addr;
+      op.dev = d;
+      if (!exec(op)) {
+        destroy(d);
+        return reply(cmd, seq, ST_BUSY);
+      }
+      *slot = d;
+      wr16(out, memSize);
+      return reply(cmd, seq, ST_OK, 2);
+    }
+
+    case CMD_DEV_REMOVE: {
+      if (len != 1) return reply(cmd, seq, ST_BAD_ARG);
+      for (Device*& d : devices_) {
+        if (!d || d->addr != p[0]) continue;
+        Op op;
+        op.type = OP_INSTALL;
+        op.addr = d->addr;
+        if (!exec(op)) return reply(cmd, seq, ST_BUSY);
+        destroy(d);
+        d = nullptr;
+        return reply(cmd, seq, ST_OK);
+      }
+      return reply(cmd, seq, ST_NO_DEVICE);
+    }
+
+    case CMD_DEV_SET_TIMING: {
+      if (len != 1 + TIMING_BYTES) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      Timing timing;
+      if (!readTiming(p + 1, timing)) return reply(cmd, seq, ST_BAD_ARG);
+      Op op;
+      op.type = OP_COPY;
+      op.dst = (uint8_t*)&d->timing;
+      op.src = (const uint8_t*)&timing;
+      op.len = sizeof(Timing);
+      return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
+    }
+
+    case CMD_DEV_ONLINE: {
+      if (len != 2) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      Op op;
+      op.type = OP_ONLINE;
+      op.dev = d;
+      op.flag = p[1] != 0;
+      return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
+    }
+
+    case CMD_MEM_WRITE: {
+      // addr, space, offset u16, data
+      if (len < 5) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      const uint32_t off = rd16(p + 2), n = len - 4;
+      if (p[1] > SPACE_WRITE_MASK || n > MAX_ATOMIC_WRITE) return reply(cmd, seq, ST_BAD_ARG);
+      if (off + n > d->memSize) return reply(cmd, seq, ST_RANGE);
+      Op op;
+      op.type = OP_COPY;
+      op.src = p + 4;
+      op.len = n;
+      if (p[1] == SPACE_MEM) {
+        op.dev = d;  // under the sequence lock
+        op.dst = d->mem + off;
+      } else op.dst = d->wmask + off;
+      if (!exec(op)) return reply(cmd, seq, ST_BUSY);
+      wr32(out, d->seq.load(std::memory_order_acquire));
+      return reply(cmd, seq, ST_OK, 4);
+    }
+
+    case CMD_MEM_READ: {
+      // addr, space, offset u16, len u16, ifNotSeq u32
+      if (len != 10) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      const uint32_t off = rd16(p + 2), n = rd16(p + 4), ifNot = rd32(p + 6);
+      if (p[1] > SPACE_WRITE_MASK) return reply(cmd, seq, ST_BAD_ARG);
+      if (off + n > d->memSize || n + 5 > MAX_PAYLOAD) return reply(cmd, seq, ST_RANGE);
+      if (p[1] == SPACE_WRITE_MASK) {
+        wr32(out, d->seq.load(std::memory_order_acquire));
+        memcpy(out + 4, d->wmask + off, n);
+        return reply(cmd, seq, ST_OK, 4 + n);
+      }
+      // Sequence lock: copy, then make sure the I2C core did not write meanwhile.
+      const uint32_t t0 = pf_.millis();
+      for (;;) {
+        const uint32_t s1 = d->seq.load(std::memory_order_acquire);
+        if (!(s1 & 1)) {
+          if (s1 == ifNot) {
+            wr32(out, s1);
+            return reply(cmd, seq, ST_NOT_MODIFIED, 4);
+          }
+          memcpy(out + 4, d->mem + off, n);
+          if (d->seq.load(std::memory_order_acquire) == s1) {
+            wr32(out, s1);
+            return reply(cmd, seq, ST_OK, 4 + n);
+          }
+        }
+        if ((uint32_t)(pf_.millis() - t0) > 500) return reply(cmd, seq, ST_BUSY);
+        pf_.relax();
+      }
+    }
+
+    default:
+      return reply(cmd, seq, ST_BAD_CMD);
+  }
+}
+
+}  // namespace bridge

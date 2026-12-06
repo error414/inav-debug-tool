@@ -1,0 +1,320 @@
+#include "engine.h"
+#include <string.h>
+
+namespace bridge {
+
+using hal::SCL;
+using hal::SDA;
+
+namespace {
+
+ENGINE_INLINE void spin(uint32_t ticks) {
+  if (!ticks) return;
+  const uint32_t t0 = hal::now();
+  while ((uint32_t)(hal::now() - t0) < ticks) {
+  }
+}
+
+}  // namespace
+
+ENGINE_INLINE uint64_t Engine::time64() {
+  const uint32_t n = hal::now();
+  t64_ += (uint32_t)(n - last32_);
+  last32_ = n;
+  return t64_;
+}
+
+ENGINE_INLINE void Engine::trace(uint32_t entry) {
+  if (!traceOn_.load(std::memory_order_relaxed)) return;
+  const uint32_t h = head_.load(std::memory_order_relaxed);
+  const uint32_t n = (h + 1) & (TRACE_SIZE - 1);
+  if (n == tail_.load(std::memory_order_acquire)) {
+    traceDropped_ = traceDropped_ + 1;
+    return;
+  }
+  ring_[h] = entry;
+  head_.store(n, std::memory_order_release);
+}
+
+uint32_t Engine::readTrace(uint32_t* out, uint32_t max) {
+  uint32_t t = tail_.load(std::memory_order_relaxed);
+  const uint32_t h = head_.load(std::memory_order_acquire);
+  uint32_t n = 0;
+  while (t != h && n < max) {
+    out[n++] = ring_[t];
+    t = (t + 1) & (TRACE_SIZE - 1);
+  }
+  tail_.store(t, std::memory_order_release);
+  return n;
+}
+
+/**
+ * Receives 8 bits. Entered with SCL low; returns EV_BYTE right after the falling edge of the 8th clock.
+ * SDA changing while SCL is high is a (repeated) START or a STOP.
+ */
+ENGINE_INLINE Engine::Ev Engine::recvByte(uint8_t& out) {
+  uint32_t v = 0;
+  uint32_t budget = hal::TIMEOUT_ITERS;
+  for (int i = 0; i < 8; i++) {
+    uint32_t p;
+    do {
+      p = hal::read();
+      if (!--budget) return EV_TIMEOUT;
+    } while (!(p & SCL));
+    const uint32_t bit = p & SDA;
+    for (;;) {
+      p = hal::read();
+      if (!(p & SCL)) break;
+      if ((p & SDA) != bit) return bit ? EV_START : EV_STOP;
+      if (!--budget) return EV_TIMEOUT;
+    }
+    v = (v << 1) | (bit ? 1 : 0);
+  }
+  out = (uint8_t)v;
+  return EV_BYTE;
+}
+
+/** Acknowledges a byte. Entered with SCL low after the 8th clock; returns after the falling edge of the 9th. */
+ENGINE_INLINE Engine::Ev Engine::ack(uint32_t stretch, uint32_t sdaDelay) {
+  if (stretch) hal::sclLow();
+  spin(sdaDelay);
+  hal::sdaLow();
+  if (stretch) {
+    spin(stretch);
+    hal::sclRelease();
+  }
+  uint32_t budget = hal::TIMEOUT_ITERS;
+  while (!(hal::read() & SCL)) {
+    if (!--budget) return EV_TIMEOUT;
+  }
+  while (hal::read() & SCL) {
+    if (!--budget) return EV_TIMEOUT;
+  }
+  hal::sdaRelease();
+  return EV_BYTE;
+}
+
+/** Sends 8 bits and samples the master's ACK. Entered with SCL low; returns after the falling edge of the 9th clock. */
+ENGINE_INLINE Engine::Ev Engine::sendByte(uint8_t v, uint32_t stretch, uint32_t sdaDelay, bool& acked) {
+  uint32_t budget = hal::TIMEOUT_ITERS;
+  if (stretch) hal::sclLow();
+  for (int i = 7; i >= 0; i--) {
+    const bool bit = (v >> i) & 1;
+    spin(sdaDelay);
+    if (bit) hal::sdaRelease();
+    else hal::sdaLow();
+    if (stretch && i == 7) {
+      spin(stretch);
+      hal::sclRelease();
+    }
+    uint32_t p;
+    do {
+      p = hal::read();
+      if (!--budget) return EV_TIMEOUT;
+    } while (!(p & SCL));
+    const uint32_t seen = p & SDA;
+    for (;;) {
+      p = hal::read();
+      if (!(p & SCL)) break;
+      // While we send a 1 the line is free: the master pulling it low under a high clock starts a new transaction.
+      if (bit && seen && !(p & SDA)) return EV_START;
+      if (!--budget) return EV_TIMEOUT;
+    }
+  }
+  spin(sdaDelay);
+  hal::sdaRelease();
+  uint32_t p;
+  do {
+    p = hal::read();
+    if (!--budget) return EV_TIMEOUT;
+  } while (!(p & SCL));
+  acked = !(p & SDA);
+  while (hal::read() & SCL) {
+    if (!--budget) return EV_TIMEOUT;
+  }
+  return EV_BYTE;
+}
+
+/** Ignores the bus until the next START or STOP. */
+ENGINE_INLINE Engine::Ev Engine::waitStartStop() {
+  uint32_t budget = hal::TIMEOUT_ITERS;
+  uint32_t prev = hal::read();
+  for (;;) {
+    const uint32_t p = hal::read();
+    if (p & prev & SCL) {
+      if ((prev & SDA) && !(p & SDA)) return EV_START;
+      if (!(prev & SDA) && (p & SDA)) return EV_STOP;
+    }
+    prev = p;
+    if (!--budget) return EV_TIMEOUT;
+  }
+}
+
+ENGINE_FN void Engine::serviceOp() {
+  uint32_t expected = POSTED;
+  if (!opState_.compare_exchange_strong(expected, RUNNING)) return;
+  Op* op = op_;
+  if (op->type == OP_INSTALL) {
+    Device* old = table_[op->addr & 127];
+    table_[op->addr & 127] = op->dev;
+    op->dev = old;
+  } else if (op->type == OP_COPY) {
+    Device* d = op->dev;
+    if (d) d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    memcpy(op->dst, op->src, op->len);
+    if (d) d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  } else if (op->type == OP_ONLINE) {
+    Device* d = op->dev;
+    d->online = op->flag;
+    d->busy = false;
+    d->onlineAt = time64() + d->timing.powerOn;
+  }
+  opState_.store(DONE, std::memory_order_release);
+}
+
+/** One transaction, from just after the START condition to STOP (or to the point where the bus stalls). */
+ENGINE_FN void Engine::transaction() {
+  Device* dev = nullptr;
+  bool dirty = false;
+  bool wrote = false;
+  Ev e;
+
+  // Ends the part of the transaction that belongs to `dev`: unlocks its memory, starts its busy time.
+  auto finish = [&]() __attribute__((always_inline)) {
+    if (!dev) return;
+    if (dirty) dev->seq.store(dev->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    if (wrote && dev->timing.busyAfterWrite) {
+      dev->busy = true;
+      dev->busyUntil = time64() + dev->timing.busyAfterWrite;
+    }
+    dev = nullptr;
+    dirty = wrote = false;
+  };
+
+  for (;;) {
+    // START: the master still holds SCL high. SDA going back up before the clock falls is an empty transaction.
+    {
+      uint32_t budget = hal::TIMEOUT_ITERS;
+      e = EV_BYTE;
+      for (;;) {
+        const uint32_t p = hal::read();
+        if (!(p & SCL)) break;
+        if (p & SDA) {
+          e = EV_STOP;
+          break;
+        }
+        if (!--budget) {
+          e = EV_TIMEOUT;
+          break;
+        }
+      }
+      if (e != EV_BYTE) break;
+    }
+
+    uint8_t ab = 0;
+    e = recvByte(ab);
+    if (e == EV_START) continue;
+    if (e != EV_BYTE) break;
+    starts = starts + 1;
+    finish();  // a repeated START may address another device
+
+    const uint64_t now = time64();
+    Device* d = table_[ab >> 1];
+    if (d && (!d->online || now < d->onlineAt)) d = nullptr;
+    if (d && d->busy) {
+      if (now < d->busyUntil) {
+        d->busyNacks = d->busyNacks + 1;
+        d = nullptr;
+      } else d->busy = false;
+    }
+    trace((uint32_t)TR_START << 24 | (d ? TR_FLAG_ACK << 16 : 0) | ab);
+    trace((uint32_t)(now >> 8));
+
+    if (!d) {
+      // Not ours: leave SDA alone (NACK) and wait for the end of the transaction.
+      if (!table_[ab >> 1]) addrNacks = addrNacks + 1;
+      e = waitStartStop();
+      if (e == EV_START) continue;
+      break;
+    }
+
+    dev = d;
+    d->transactions = d->transactions + 1;
+    e = ack(d->timing.addrStretch, d->timing.sdaDelay);
+    if (e != EV_BYTE) break;
+
+    if (ab & 1) {
+      for (;;) {
+        const uint8_t v = modelRead(d);
+        bool acked = false;
+        e = sendByte(v, d->timing.readStretch, d->timing.sdaDelay, acked);
+        if (e != EV_BYTE) break;
+        d->bytesRead = d->bytesRead + 1;
+        trace((uint32_t)TR_READ << 24 | (acked ? TR_FLAG_ACK << 16 : 0) | v);
+        if (!acked) {
+          e = waitStartStop();
+          break;
+        }
+      }
+    } else {
+      modelWriteBegin(d);
+      uint32_t idx = 0;
+      for (;;) {
+        uint8_t b = 0;
+        e = recvByte(b);
+        if (e != EV_BYTE) break;
+        if (modelWriteTouchesMem(d, idx)) {
+          if (!dirty) {
+            dirty = true;
+            d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+          }
+          wrote = true;
+        }
+        modelWrite(d, idx++, b);
+        d->bytesWritten = d->bytesWritten + 1;
+        trace((uint32_t)TR_WRITE << 24 | TR_FLAG_ACK << 16 | b);
+        e = ack(d->timing.writeStretch, d->timing.sdaDelay);
+        if (e != EV_BYTE) break;
+      }
+    }
+    if (e != EV_START) break;
+  }
+
+  hal::sdaRelease();
+  hal::sclRelease();
+  finish();
+  if (e == EV_TIMEOUT) {
+    timeouts = timeouts + 1;
+    trace((uint32_t)TR_TIMEOUT << 24);
+  } else trace((uint32_t)TR_STOP << 24);
+}
+
+ENGINE_FN void Engine::run() {
+  const uint32_t IDLE_BUS = SCL | SDA;
+  hal::sdaRelease();
+  hal::sclRelease();
+  last32_ = hal::now();
+  uint32_t prev = 0;
+  uint32_t housekeeping = 0;
+  for (;;) {
+    uint32_t p = hal::read() & IDLE_BUS;
+    if (opState_.load(std::memory_order_acquire) == POSTED) {
+      serviceOp();
+      // The copy took a moment. `prev` is from before it, so a START that happened meanwhile is still seen below.
+      p = hal::read() & IDLE_BUS;
+    }
+    if (prev == IDLE_BUS && p != IDLE_BUS) {
+      // SDA fell under a high clock: START. (SCL already low: the START itself slipped past, the address has not.)
+      transaction();
+      prev = hal::read() & IDLE_BUS;
+      continue;
+    }
+    prev = p;
+    if (!(++housekeeping & 0x3FFF)) {
+      time64();
+      if (!hal::alive()) return;
+    }
+  }
+}
+
+}  // namespace bridge

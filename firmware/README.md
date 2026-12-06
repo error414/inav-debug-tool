@@ -1,0 +1,146 @@
+# I2C bridge firmware
+
+An ESP32 that pretends to be I2C devices for a flight controller. The app describes the devices over USB, the ESP32
+answers on the I2C bus on its own.
+
+```
+INAV Debug Tool  ──USB / UART──►  ESP32 (this firmware)  ──I2C──►  flight controller (I2C master)
+```
+
+## Hardware
+
+Any ESP32 dev board with the classic dual-core ESP32 (ESP32-WROOM / DevKitC / NodeMCU-32S).
+
+| ESP32 | Flight controller |
+| --- | --- |
+| GPIO 21 | SDA |
+| GPIO 22 | SCL |
+| GND | GND |
+
+Both sides are 3.3 V. The flight controller has the bus pull-ups; the weak internal pull-ups of the ESP32 are on as well
+(`BRIDGE_INTERNAL_PULLUPS`). Pins and the UART speed are set in `platformio.ini`; SDA and SCL must be GPIO 0-31.
+Do not power the ESP32 from the flight controller and from USB at the same time.
+
+## Build
+
+```
+pio run -e esp32dev -t upload    # build and flash
+pio run -e hosttest -t exec      # tests on the PC: the real engine against a simulated bus and I2C master
+pio run -e sim                   # PC build of the bridge, see "Without hardware"
+```
+
+## How it works
+
+Why an ESP32 and not an ESP8266: the ESP8266 has one core, so the UART and the bus would fight for it, and an
+interrupt-driven software slave on it is not dependable at 400 kHz. The ESP32 has two cores, so one of them can do
+nothing but watch the bus.
+
+- **Core 1** runs `Engine::run()` with interrupts disabled and never leaves it. It polls SCL and SDA in a tight loop
+  from RAM (bit-banged slave, no I2C peripheral), so it decides about every ACK, every bit and every clock stretch,
+  and the configured delays are exact. It answers for any number of 7-bit addresses.
+- **Core 0** runs FreeRTOS and the UART protocol. WiFi and Bluetooth are never started.
+
+The I2C core is the only one that writes device memory, and it never waits for the other core:
+
+- **PC writes** (`MEM_WRITE`) go into a one-slot mailbox. The I2C core applies them only while the bus is idle, i.e.
+  between a STOP and the next START, so the flight controller never reads a value that is half written.
+  One write of up to 64 bytes is applied in one piece.
+- **PC reads** (`MEM_READ`) use a sequence lock: the I2C core makes the device's sequence number odd before the first
+  byte of a transaction changes the memory and even again at its end. The UART core copies the memory and repeats the
+  copy if the number changed or is odd, so the PC never gets a mix of two states, and the bus is never held up for it.
+- The bus trace goes through a single-producer single-consumer ring; when the UART is too slow, entries are dropped
+  and counted, the bus is never slowed down.
+
+A transaction is everything from START to STOP. Unknown addresses are not acknowledged. If the bus stalls in the
+middle of a transaction (flight controller reset), the bridge releases both lines after a few hundred milliseconds.
+
+### Device kinds
+
+| Kind | Behaviour |
+| --- | --- |
+| 0 register map | Like most sensors and EEPROMs: a write starts with 0, 1 or 2 register-address bytes (MSB first), the rest is data; a read returns data from the register pointer; the pointer auto-increments and wraps at the end of the memory. Every byte has a write mask: the master can change only the bits set in it (`0xFF` read/write, `0x00` read-only). |
+| 1 SSD1306 | Interprets control bytes and commands, keeps the 128×64 display RAM. Memory image: 1024 bytes of display RAM (page × 128 + segment), then 32 bytes of controller state (`Ssd1306State` in `src/device.h`). A read returns the status byte. Scrolling is accepted but not simulated. |
+
+### Timing
+
+Per device, changeable at any time:
+
+| Field | Meaning |
+| --- | --- |
+| `addrStretchUs` | SCL held low before the address is acknowledged |
+| `writeStretchUs` | SCL held low before each written byte is acknowledged |
+| `readStretchUs` | SCL held low before each byte the device sends |
+| `busyAfterWriteUs` | after a write the address is not acknowledged for this long (EEPROM write cycle, conversion time) |
+| `powerOnUs` | time between "online" and the first acknowledged address |
+| `sdaDelayNs` | SCL falling edge → SDA change, on top of the reaction time of the bridge |
+
+Delays up to 10 s, SDA delay up to 100 µs.
+
+### Limits, and what has not been measured
+
+The logic is tested on the PC (`hosttest`) at 100, 400 and 800 kHz with a simulated master, including clock
+stretching, busy times, recovery from an abandoned transaction and the atomicity of both directions. The firmware
+builds for the ESP32 and the whole engine is linked into RAM. **It has not been run on real hardware yet**: the
+reaction time of the polling loop (expected around 0.1-0.2 µs per sample at 240 MHz) and with it the highest bus
+speed still have to be measured with a logic analyser. 100 and 400 kHz should have a comfortable margin; treat
+800 kHz as an experiment.
+
+## UART protocol
+
+Default 921600 Bd, 8N1 (`BRIDGE_BAUD`; the app must use the same). The ESP32 UART itself works up to 5 Mbaud, the
+limit is the USB-serial chip of the board: CP2102 about 1 Mbaud, CH340 2 Mbaud, CP2102N 3 Mbaud.
+
+```
+A5 5A | cmd | seq | len u16 | payload | crc u16
+```
+
+Little-endian. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `cmd` .. end of payload. A response has
+`cmd | 0x80`, the `seq` of the request and a status byte in front of its data. Events have their own counter in `seq`.
+
+| Cmd | Name | Request payload | Response data |
+| --- | --- | --- | --- |
+| 0x01 | HELLO | – | protocol u8, fw major u8, fw minor u8, chip u8 (0 PC, 1 ESP32), cpu MHz u16, SDA pin u8, SCL pin u8, max payload u16, max device memory u16, max devices u8, device kinds u8, baud u32, ticks per µs u32, max atomic write u16 |
+| 0x02 | RESET | – | – (removes all devices, trace off) |
+| 0x04 | GET_STATS | – | starts u32, unanswered addresses u32, stalled transactions u32, dropped trace entries u32, uptime ms u32, trace on u8, device count u8, then per device: addr u8, online u8, seq u32, transactions u32, bytes written u32, bytes read u32, busy NACKs u32 |
+| 0x05 | TRACE | on u8 | – |
+| 0x10 | DEV_ADD | addr u8, kind u8, register address bytes u8, flags u8 (bit 0 auto-increment), memory size u16, timing | memory size u16. The device starts offline, zeroed (SSD1306: datasheet reset state), fully writable. |
+| 0x11 | DEV_REMOVE | addr u8 | – |
+| 0x12 | DEV_SET_TIMING | addr u8, timing | – |
+| 0x13 | DEV_ONLINE | addr u8, online u8 | – (online restarts the power-on delay) |
+| 0x20 | MEM_WRITE | addr u8, space u8 (0 memory, 1 write mask), offset u16, data (≤ 64 bytes) | seq u32 |
+| 0x21 | MEM_READ | addr u8, space u8, offset u16, length u16, if-not-seq u32 (0xFFFFFFFF = always) | seq u32, data. Status NOT_MODIFIED (and only seq) when the memory still has generation if-not-seq. |
+| 0x70 | EVT_TRACE (event) | | dropped u32, then entries u32 |
+
+Timing = `addrStretchUs, writeStretchUs, readStretchUs, busyAfterWriteUs, powerOnUs, sdaDelayNs`, six u32.
+
+Status: 0 OK, 1 unknown command, 2 bad argument, 3 no such device, 4 address taken, 5 no memory / slots,
+6 bus did not go idle, 7 not modified, 8 out of range.
+
+Trace entry: `type << 24 | flags << 16 | data`; type 1 START (data = address byte with R/W, flag bit 0 = acknowledged;
+followed by one raw entry with the time in units of 256 ticks), 2 written byte, 3 read byte (flag bit 0 = acknowledged
+by the master), 4 STOP, 5 transaction abandoned.
+
+Typical session: `HELLO`, `RESET`, per device `DEV_ADD` → `MEM_WRITE` of the write mask and of the reset values →
+`DEV_ONLINE`, then `GET_STATS` periodically and `MEM_READ` of the devices whose `seq` changed.
+
+## Without hardware
+
+`pio run -e sim` builds the same engine and protocol code for the PC, with a simulated bus and a pretend flight
+controller that looks for an SSD1306 and keeps drawing on it. It speaks the UART protocol on stdin / stdout:
+
+```
+node firmware/host/tcp-bridge.mjs      # serves it on tcp://127.0.0.1:5770
+```
+
+In the app pick **TCP** in the I2C device simulator. The app's test suite (`npm test`) uses this build too when it exists.
+
+## Files
+
+| Path | Contents |
+| --- | --- |
+| `src/engine.*` | bit-banged I2C slave, mailbox, trace ring |
+| `src/device.h` | device memory, timing, the register-map and SSD1306 models |
+| `src/bridge.*` | UART protocol |
+| `src/hal.h` | pin and time access (ESP32 registers, or the simulation) |
+| `src/main.cpp` | ESP32 start-up: pins, cores, watchdogs |
+| `host/` | simulated bus and master, tests, PC build of the bridge |

@@ -1,0 +1,339 @@
+import { BRIDGE_PROTOCOL_VERSION, BridgeClient, Cmd, encodeDeviceAdd, encodeFrame, encodeSetTiming, I2cKind, MemSpace, TraceDecoder, type BridgeInfo, type BridgeStats, type I2cTraceRecord } from '@shared/i2cBridge'
+import {
+  buildResetImage,
+  buildWriteMask,
+  deviceType,
+  idleI2cStatus,
+  nonDefaultRuns,
+  validateDevices,
+  type I2cDeviceConfig,
+  type I2cMemorySnapshot,
+  type I2cSimSettings,
+  type I2cSimStatus
+} from '@shared/i2cDevices'
+import { connectLink, type Link } from './link'
+
+const RECONNECT_MS = 700
+const POLL_MS = 40
+/** A dev board resets when its port is opened and needs a moment to boot. */
+const HELLO_ATTEMPTS = 25
+const TRACE_FLUSH_MS = 100
+
+const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
+
+export interface I2cSimEvents {
+  status(status: I2cSimStatus): void
+  memory(snapshot: I2cMemorySnapshot): void
+  trace(records: I2cTraceRecord[]): void
+}
+
+/**
+ * Virtual I2C devices. The devices themselves live in the bridge (an ESP32 wired to the flight controller's I2C bus);
+ * this class describes them to the bridge, mirrors their memory for the UI and passes on memory writes from the app.
+ */
+export class I2cSimulator {
+  private settings: I2cSimSettings | null = null
+  /** What the user wants on the bus. */
+  private wanted: I2cDeviceConfig[] = []
+  /** What the bridge has been told. */
+  private applied = new Map<string, I2cDeviceConfig>()
+  private lastSeq = new Map<number, number>()
+  private snapshots = new Map<string, I2cMemorySnapshot>()
+
+  private running = false
+  private generation = 0
+  private link: Link | null = null
+  private abortLink: (() => void) | null = null
+  private linkState: I2cSimStatus['link'] = 'off'
+  private error: string | null = null
+  private client: BridgeClient | null = null
+  private bridge: BridgeInfo | null = null
+  private stats: BridgeStats | null = null
+  private ready = false
+  private reconnectTimer: NodeJS.Timeout | null = null
+  private pollTimer: NodeJS.Timeout | null = null
+  private polling = false
+  private syncing: Promise<void> = Promise.resolve()
+  private decoder: TraceDecoder | null = null
+  private traceBuffer: I2cTraceRecord[] = []
+  private traceTimer: NodeJS.Timeout | null = null
+
+  constructor(private events: I2cSimEvents) {}
+
+  status(): I2cSimStatus {
+    if (!this.running) return { ...idleI2cStatus, error: this.error }
+    let bus: I2cSimStatus['bus'] = null
+    let devices: I2cSimStatus['devices'] = []
+    if (this.stats) {
+      const { devices: perDevice, ...rest } = this.stats
+      bus = rest
+      devices = perDevice.flatMap((d) => {
+        const config = [...this.applied.values()].find((c) => c.address === d.address)
+        return config ? [{ ...d, id: config.id }] : []
+      })
+    }
+    return { running: true, link: this.linkState, ready: this.ready, error: this.error, bridge: this.bridge, bus, devices }
+  }
+
+  start(settings: I2cSimSettings, devices: I2cDeviceConfig[]): I2cSimStatus {
+    this.stop()
+    if (settings.link.kind === 'none') throw new Error('No bridge port selected')
+    const problem = validateDevices(devices)
+    if (problem) throw new Error(problem)
+    this.settings = settings
+    this.wanted = devices
+    this.running = true
+    this.generation++
+    this.error = null
+    this.open()
+    return this.status()
+  }
+
+  stop(): I2cSimStatus {
+    // Take the devices off the bus: with the app gone nobody would see what the flight controller writes to them.
+    const farewell = this.link !== null && this.ready
+    if (farewell) this.link?.write(encodeFrame(Cmd.RESET, 0))
+    this.running = false
+    this.generation++
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = null
+    const abort = this.abortLink
+    this.abortLink = null
+    // Give the RESET a moment to leave the serial port before it closes.
+    if (abort && farewell) setTimeout(abort, 120)
+    else abort?.()
+    this.dropSession()
+    this.linkState = 'off'
+    const status = this.status()
+    this.events.status(status)
+    return status
+  }
+
+  /** Replaces the device list; while running the bridge is brought in line with it. */
+  setDevices(devices: I2cDeviceConfig[]): I2cSimStatus {
+    const problem = validateDevices(devices)
+    if (problem) {
+      // Keep simulating the last valid set; the UI shows the problem next to the device.
+      return this.status()
+    }
+    this.wanted = devices
+    if (this.ready) this.queueSync()
+    return this.status()
+  }
+
+  /** Latest copy of the memory of every device on the bus. */
+  memory(): I2cMemorySnapshot[] {
+    return [...this.snapshots.values()].filter((s) => this.applied.has(s.id))
+  }
+
+  /** Switches the bus trace on or off, also while running. */
+  setTrace(on: boolean): I2cSimStatus {
+    if (this.settings) this.settings = { ...this.settings, trace: on }
+    if (this.client && this.ready) void this.client.request(Cmd.TRACE, Uint8Array.of(on ? 1 : 0)).catch(() => undefined)
+    return this.status()
+  }
+
+  /** Changes device memory behind the back of the I2C master, atomically per `maxAtomicWrite` bytes. */
+  async writeMemory(id: string, offset: number, data: Uint8Array): Promise<void> {
+    const device = this.applied.get(id)
+    if (!this.client || !this.bridge || !this.ready || !device) throw new Error('The device is not on the simulated bus')
+    await this.client.writeMemory(device.address, offset, data, this.bridge.maxAtomicWrite)
+  }
+
+  // ---- link ----
+
+  private dropSession(): void {
+    this.client?.close()
+    this.client = null
+    this.link = null
+    this.ready = false
+    this.bridge = null
+    this.stats = null
+    this.applied.clear()
+    this.lastSeq.clear()
+    this.snapshots.clear()
+    this.decoder = null
+    if (this.pollTimer) clearTimeout(this.pollTimer)
+    if (this.traceTimer) clearTimeout(this.traceTimer)
+    this.pollTimer = this.traceTimer = null
+    this.traceBuffer = []
+    this.polling = false
+  }
+
+  private open(): void {
+    const settings = this.settings
+    if (!this.running || !settings || settings.link.kind === 'none') return
+    const gen = this.generation
+    if (this.linkState !== 'reconnecting') this.linkState = 'connecting'
+    this.abortLink = connectLink(settings.link, {
+      onOpen: (link) => {
+        if (gen !== this.generation) return link.close()
+        this.link = link
+        this.linkState = 'open'
+        const client = new BridgeClient((bytes) => this.link?.write(bytes))
+        client.onEvent = (frame) => {
+          if (frame.cmd !== Cmd.EVT_TRACE || !this.decoder) return
+          this.pushTrace(this.decoder.feed(frame.payload))
+        }
+        this.client = client
+        this.events.status(this.status())
+        void this.setup(client, gen)
+      },
+      onData: (data) => {
+        if (gen === this.generation) this.client?.feed(data)
+      },
+      onLost: (reason) => {
+        if (gen !== this.generation) return
+        const wasOpen = this.linkState === 'open'
+        this.dropSession()
+        this.linkState = 'reconnecting'
+        if (reason) this.error = reason
+        else if (wasOpen) this.error = 'Connection to the bridge closed'
+        this.events.status(this.status())
+        this.reconnectTimer = setTimeout(() => this.open(), RECONNECT_MS)
+      }
+    })
+  }
+
+  /** Finds the bridge, wipes whatever it simulated before and loads the current devices. */
+  private async setup(client: BridgeClient, gen: number): Promise<void> {
+    try {
+      let info: BridgeInfo | null = null
+      for (let attempt = 0; attempt < HELLO_ATTEMPTS && !info; attempt++) {
+        if (gen !== this.generation || client !== this.client) return
+        info = await client.hello().catch(() => null)
+      }
+      if (gen !== this.generation || client !== this.client) return
+      if (!info) throw new Error('No answer from the bridge. Is the ESP32 flashed with the bridge firmware and the baud rate the same as in the firmware?')
+      if (info.protocol !== BRIDGE_PROTOCOL_VERSION) throw new Error(`The bridge firmware speaks protocol ${info.protocol}, this app needs ${BRIDGE_PROTOCOL_VERSION}. Flash the firmware from the firmware folder.`)
+      this.bridge = info
+      this.decoder = new TraceDecoder(info.ticksPerUs)
+      await client.request(Cmd.RESET)
+      this.applied.clear()
+      this.lastSeq.clear()
+      await this.sync(client)
+      await client.request(Cmd.TRACE, Uint8Array.of(this.settings?.trace ? 1 : 0))
+      if (gen !== this.generation || client !== this.client) return
+      this.ready = true
+      this.error = null
+      this.events.status(this.status())
+      this.schedulePoll(client, gen)
+    } catch (e) {
+      if (gen !== this.generation || client !== this.client) return
+      // Start over through the reconnect path: the board may simply not have booted yet.
+      this.error = errText(e)
+      const abort = this.abortLink
+      this.abortLink = null
+      abort?.()
+      this.dropSession()
+      this.linkState = 'reconnecting'
+      this.events.status(this.status())
+      this.reconnectTimer = setTimeout(() => this.open(), RECONNECT_MS * 3)
+    }
+  }
+
+  // ---- devices ----
+
+  private queueSync(): void {
+    const client = this.client
+    if (!client) return
+    this.syncing = this.syncing
+      .then(() => (client === this.client ? this.sync(client) : undefined))
+      .catch((e) => {
+        this.error = errText(e)
+        this.events.status(this.status())
+      })
+  }
+
+  /** Makes the bridge simulate exactly `wanted`. */
+  private async sync(client: BridgeClient): Promise<void> {
+    const wanted = this.wanted
+    const wantedIds = new Set(wanted.map((d) => d.id))
+    // Removals first, so an address can move from one device to another.
+    for (const [id, old] of [...this.applied]) {
+      const next = wanted.find((d) => d.id === id)
+      if (wantedIds.has(id) && next && next.address === old.address && next.type === old.type) continue
+      await client.request(Cmd.DEV_REMOVE, Uint8Array.of(old.address))
+      this.applied.delete(id)
+      this.lastSeq.delete(old.address)
+    }
+    for (const d of wanted) {
+      const old = this.applied.get(d.id)
+      if (!old) {
+        await this.addDevice(client, d)
+      } else {
+        if (JSON.stringify(old.timing) !== JSON.stringify(d.timing)) await client.request(Cmd.DEV_SET_TIMING, encodeSetTiming(d.address, d.timing))
+        if (old.online !== d.online) await client.request(Cmd.DEV_ONLINE, Uint8Array.of(d.address, d.online ? 1 : 0))
+      }
+      this.applied.set(d.id, structuredClone(d))
+    }
+  }
+
+  private async addDevice(client: BridgeClient, d: I2cDeviceConfig): Promise<void> {
+    const type = deviceType(d.type)
+    const bridge = this.bridge
+    if (!type || !bridge) throw new Error(`Unknown device type ${d.type}`)
+    if (type.kind >= bridge.kinds) throw new Error(`The bridge firmware is too old to simulate ${type.name}`)
+    if (type.memSize > bridge.maxMemory) throw new Error(`${type.name} needs more memory than the bridge offers`)
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: d.address, kind: type.kind, regAddrBytes: type.regAddrBytes, autoIncrement: type.autoIncrement, memSize: type.memSize, timing: d.timing }))
+    // The device is still off the bus: describe which registers the master may write and what they hold after reset.
+    if (type.kind === I2cKind.REGMAP) {
+      for (const run of nonDefaultRuns(buildWriteMask(type), 0xff, bridge.maxAtomicWrite)) await client.writeMemory(d.address, run.offset, run.bytes, bridge.maxAtomicWrite, MemSpace.WRITE_MASK)
+      for (const run of nonDefaultRuns(buildResetImage(type), 0x00, bridge.maxAtomicWrite)) await client.writeMemory(d.address, run.offset, run.bytes, bridge.maxAtomicWrite)
+    }
+    if (d.online) await client.request(Cmd.DEV_ONLINE, Uint8Array.of(d.address, 1))
+  }
+
+  // ---- mirror ----
+
+  private schedulePoll(client: BridgeClient, gen: number): void {
+    this.pollTimer = setTimeout(() => void this.poll(client, gen), POLL_MS)
+  }
+
+  private async poll(client: BridgeClient, gen: number): Promise<void> {
+    if (gen !== this.generation || client !== this.client || this.polling) return
+    this.polling = true
+    try {
+      await this.syncing
+      const stats = await client.stats()
+      if (gen !== this.generation || client !== this.client) return
+      this.stats = stats
+      for (const d of stats.devices) {
+        if (this.lastSeq.get(d.address) === d.seq) continue
+        const config = [...this.applied.values()].find((c) => c.address === d.address)
+        const type = config && deviceType(config.type)
+        if (!config || !type) continue
+        // One request for the whole memory: a single consistent picture, never a mix of two frames.
+        const mem = await client.readMemory(d.address, 0, type.memSize, this.lastSeq.get(d.address))
+        if (gen !== this.generation || client !== this.client) return
+        if (!mem) continue
+        this.lastSeq.set(d.address, mem.seq)
+        const snapshot: I2cMemorySnapshot = { id: config.id, address: d.address, seq: mem.seq, data: mem.data }
+        this.snapshots.set(config.id, snapshot)
+        this.events.memory(snapshot)
+      }
+      if (this.error && this.ready) this.error = null
+      this.events.status(this.status())
+    } catch (e) {
+      if (gen !== this.generation || client !== this.client) return
+      // A lost answer is not the end; a dead link is reported by the link itself.
+      this.error = errText(e)
+      this.events.status(this.status())
+    } finally {
+      this.polling = false
+      if (gen === this.generation && client === this.client) this.schedulePoll(client, gen)
+    }
+  }
+
+  private pushTrace(records: I2cTraceRecord[]): void {
+    if (!records.length) return
+    this.traceBuffer.push(...records)
+    if (this.traceTimer) return
+    this.traceTimer = setTimeout(() => {
+      this.traceTimer = null
+      const batch = this.traceBuffer
+      this.traceBuffer = []
+      this.events.trace(batch)
+    }, TRACE_FLUSH_MS)
+  }
+}

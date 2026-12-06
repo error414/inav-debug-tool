@@ -6,11 +6,13 @@ A desktop toolbox for debugging INAV. On startup you pick a mode:
   and the configurator (TCP or UDP). It forwards all traffic and shows every MSP frame with its direction and decoded payload.
 - **Debug log** – a standalone view of the firmware log (`MSP_DEBUGMSG`) with a single connection to the flight controller,
   an equivalent of `dbg-tool`.
-- **Device simulator** – simulates a peripheral connected to a flight controller UART. So far an **ADS-B receiver**.
+- **Device simulator** – simulates a peripheral connected to the flight controller: an **ADS-B receiver** on a UART,
+  or **I2C devices** (so far an SSD1306 display) through an ESP32 bridge.
 
 ```
 INAV Configurator  ──TCP/UDP──►  MSP pass-through  ──COM port──►  Flight controller
                                    ADS-B simulator  ──COM port──►  Flight controller UART (MAVLink)
+                                     I2C simulator  ──COM port──►  ESP32 bridge  ──I2C──►  Flight controller
 ```
 
 ## Running
@@ -60,6 +62,35 @@ INAV keeps aircraft. INAV remembers the 5 nearest aircraft and ignores messages 
 with ICAO 0, or with more than 10 s since last contact – the form warns about these.
 
 Map tiles are downloaded from OpenStreetMap, so the map needs an internet connection; the simulation works without one.
+
+## I2C device simulator
+
+Virtual I2C devices for the flight controller. An ESP32 flashed with the firmware from [`firmware/`](firmware/README.md)
+is wired to the I2C pads of the flight controller (SDA, SCL, GND) and to the PC over USB. The devices live in the ESP32:
+it answers on the bus by itself, with the timing of the simulated part, and keeps their memory. The app tells it which
+devices to be, mirrors their memory and can change it at any time.
+
+1. Flash the bridge: `cd firmware && pio run -e esp32dev -t upload`.
+2. Pick the serial port of the ESP32 (921600 Bd unless changed in `firmware/platformio.ini`).
+3. **Add** a device, choose its address and, if needed, its timing: clock stretching, busy time after a write,
+   power-on delay, SDA output delay. The defaults follow the datasheet of the part.
+4. **Start**. The device appears on the bus; its switch unplugs it without removing it. Edits take effect immediately.
+
+Reads and writes are atomic in both directions: a memory write from the app is applied between two bus transactions,
+and the app always receives the device memory as it was between two transactions, never half of an update.
+
+**SSD1306**: the bridge interprets the display commands and keeps the display RAM; the app shows the picture the
+module would show (segment re-map, COM scan direction, start line, offset, multiplex ratio, inversion, sleep) and the
+state of the controller. On the INAV side the OLED is driven by the `DASHBOARD` feature, on targets built with it.
+
+**Bus log** lists every transaction the bridge sees, including addresses nobody answers – useful for finding out
+what the flight controller is looking for.
+
+Without hardware: `cd firmware && pio run -e sim`, then `node firmware/host/tcp-bridge.mjs` and connect over **TCP**.
+That runs the same firmware code on the PC with a pretend flight controller drawing on the display.
+
+To add a register-based device (sensor, EEPROM), describe it in `src/shared/i2cDevices.ts`: memory size, register
+address width, which registers the master may write and their reset values. No firmware change is needed.
 
 ### UDP and INAV Configurator on the same computer
 
@@ -129,4 +160,9 @@ in the top bar; the app remembers it across restarts.
 | `src/shared/mavlink.ts`, `src/shared/adsb.ts` | MAVLink v1/v2 codec, aircraft model, presets and position-along-route calculation |
 | `src/main/adsbSim.ts` | ADS-B simulator (timing, sending, reading FC telemetry) |
 | `src/renderer/src/adsb/` | simulator UI: map (Leaflet), aircraft list, form |
+| `firmware/` | ESP32 firmware of the I2C bridge (PlatformIO), its tests and PC build |
+| `src/shared/i2cBridge.ts` | UART protocol of the bridge: framing, payloads, request / response client, bus trace decoder |
+| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture |
+| `src/main/i2cSim.ts` | I2C simulator: configures the bridge, mirrors device memory, passes on memory writes |
+| `src/renderer/src/i2c/` | I2C simulator UI: device list, virtual display, timing, bus log |
 | `src/renderer/src/components/` | UI (Material Design 3) |

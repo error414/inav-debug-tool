@@ -1,0 +1,484 @@
+/**
+ * Wire protocol between the app and the I2C bridge (an ESP32 pretending to be I2C devices), see firmware/README.md.
+ *
+ *   A5 5A | cmd | seq | len u16 | payload | CRC-16/CCITT-FALSE over cmd..payload
+ *
+ * A response carries `cmd | 0x80`, the sequence number of the request and a status byte in front of its data.
+ * Everything is little-endian.
+ */
+
+export const BRIDGE_PROTOCOL_VERSION = 1
+export const BRIDGE_DEFAULT_BAUD = 921600
+
+export const Cmd = {
+  HELLO: 0x01,
+  RESET: 0x02,
+  GET_STATS: 0x04,
+  TRACE: 0x05,
+  DEV_ADD: 0x10,
+  DEV_REMOVE: 0x11,
+  DEV_SET_TIMING: 0x12,
+  DEV_ONLINE: 0x13,
+  MEM_WRITE: 0x20,
+  MEM_READ: 0x21,
+  EVT_TRACE: 0x70
+} as const
+
+export const Status = {
+  OK: 0,
+  BAD_CMD: 1,
+  BAD_ARG: 2,
+  NO_DEVICE: 3,
+  EXISTS: 4,
+  NO_MEM: 5,
+  BUSY: 6,
+  NOT_MODIFIED: 7,
+  RANGE: 8
+} as const
+
+const STATUS_TEXT: Record<number, string> = {
+  1: 'unknown command',
+  2: 'invalid argument',
+  3: 'no such device',
+  4: 'the address is already taken',
+  5: 'out of memory or device slots',
+  6: 'the I2C bus did not go idle',
+  7: 'not modified',
+  8: 'outside of the device memory'
+}
+export const statusText = (status: number): string => STATUS_TEXT[status] ?? `status ${status}`
+
+export const I2cKind = { REGMAP: 0, SSD1306: 1 } as const
+export const MemSpace = { MEMORY: 0, WRITE_MASK: 1 } as const
+export const DEV_FLAG_AUTO_INCREMENT = 0x01
+
+/** How a simulated device behaves in time, taken from its datasheet. */
+export interface I2cTiming {
+  /** SCL held low before the address is acknowledged. */
+  addrStretchUs: number
+  /** SCL held low before every written byte is acknowledged. */
+  writeStretchUs: number
+  /** SCL held low before every byte the device sends. */
+  readStretchUs: number
+  /** After a write the device does not acknowledge its address for this long (EEPROM write cycle, conversion time). */
+  busyAfterWriteUs: number
+  /** Time between switching the device on and its first acknowledged address. */
+  powerOnUs: number
+  /** SCL falling edge to SDA change, for ACK and data bits. */
+  sdaDelayNs: number
+}
+
+export const NO_DELAYS: I2cTiming = { addrStretchUs: 0, writeStretchUs: 0, readStretchUs: 0, busyAfterWriteUs: 0, powerOnUs: 0, sdaDelayNs: 0 }
+export const MAX_DELAY_US = 10_000_000
+export const MAX_SDA_DELAY_NS = 100_000
+
+export interface BridgeInfo {
+  protocol: number
+  firmware: string
+  /** 0 = the PC simulator of the bridge, 1 = ESP32. */
+  chip: number
+  cpuMhz: number
+  sdaPin: number
+  sclPin: number
+  maxPayload: number
+  maxMemory: number
+  maxDevices: number
+  kinds: number
+  baud: number
+  ticksPerUs: number
+  /** Largest memory write the bridge applies in one piece. */
+  maxAtomicWrite: number
+}
+
+export interface BridgeDeviceStats {
+  address: number
+  online: boolean
+  /** Generation of the device memory; changes whenever the I2C master or the PC writes it. */
+  seq: number
+  transactions: number
+  bytesWritten: number
+  bytesRead: number
+  busyNacks: number
+}
+
+export interface BridgeStats {
+  starts: number
+  addrNacks: number
+  timeouts: number
+  traceDropped: number
+  uptimeMs: number
+  traceOn: boolean
+  devices: BridgeDeviceStats[]
+}
+
+export interface BridgeFrame {
+  cmd: number
+  seq: number
+  payload: Uint8Array
+}
+
+/** CRC-16/CCITT-FALSE: polynomial 0x1021, initial value 0xFFFF. */
+export function crc16(data: Uint8Array, crc = 0xffff): number {
+  for (const byte of data) {
+    crc ^= byte << 8
+    for (let i = 0; i < 8; i++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff
+  }
+  return crc
+}
+
+export function encodeFrame(cmd: number, seq: number, payload: Uint8Array = new Uint8Array(0)): Uint8Array {
+  const out = new Uint8Array(8 + payload.length)
+  out[0] = 0xa5
+  out[1] = 0x5a
+  out[2] = cmd
+  out[3] = seq
+  out[4] = payload.length & 0xff
+  out[5] = payload.length >> 8
+  out.set(payload, 6)
+  const crc = crc16(out.subarray(2, 6 + payload.length))
+  out[6 + payload.length] = crc & 0xff
+  out[7 + payload.length] = crc >> 8
+  return out
+}
+
+const MAX_FRAME_PAYLOAD = 8192
+
+/** Splits the byte stream from the bridge into frames. Boot messages, noise and frames with a bad CRC are skipped. */
+export class BridgeParser {
+  private buf = new Uint8Array(0)
+  /** Bytes that were not part of a valid frame. */
+  skipped = 0
+
+  feed(data: Uint8Array): BridgeFrame[] {
+    const joined = new Uint8Array(this.buf.length + data.length)
+    joined.set(this.buf)
+    joined.set(data, this.buf.length)
+    const frames: BridgeFrame[] = []
+    let i = 0
+    while (i < joined.length) {
+      if (joined[i] !== 0xa5) {
+        i++
+        this.skipped++
+        continue
+      }
+      if (i + 6 > joined.length) break
+      const len = joined[i + 4] | (joined[i + 5] << 8)
+      if (joined[i + 1] !== 0x5a || len > MAX_FRAME_PAYLOAD) {
+        i++
+        this.skipped++
+        continue
+      }
+      if (i + 8 + len > joined.length) break
+      const crc = joined[i + 6 + len] | (joined[i + 7 + len] << 8)
+      if (crc16(joined.subarray(i + 2, i + 6 + len)) !== crc) {
+        i++
+        this.skipped++
+        continue
+      }
+      frames.push({ cmd: joined[i + 2], seq: joined[i + 3], payload: joined.slice(i + 6, i + 6 + len) })
+      i += 8 + len
+    }
+    this.buf = joined.slice(i)
+    return frames
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// payloads
+// ---------------------------------------------------------------------------------------------------------------
+
+const view = (b: Uint8Array): DataView => new DataView(b.buffer, b.byteOffset, b.byteLength)
+
+export function encodeTiming(t: I2cTiming): Uint8Array {
+  const out = new Uint8Array(24)
+  const v = view(out)
+  const us = (value: number): number => Math.max(0, Math.min(MAX_DELAY_US, Math.round(value)))
+  v.setUint32(0, us(t.addrStretchUs), true)
+  v.setUint32(4, us(t.writeStretchUs), true)
+  v.setUint32(8, us(t.readStretchUs), true)
+  v.setUint32(12, us(t.busyAfterWriteUs), true)
+  v.setUint32(16, us(t.powerOnUs), true)
+  v.setUint32(20, Math.max(0, Math.min(MAX_SDA_DELAY_NS, Math.round(t.sdaDelayNs))), true)
+  return out
+}
+
+export interface DeviceAddRequest {
+  address: number
+  kind: number
+  regAddrBytes: number
+  autoIncrement: boolean
+  memSize: number
+  timing: I2cTiming
+}
+
+export function encodeDeviceAdd(d: DeviceAddRequest): Uint8Array {
+  const out = new Uint8Array(30)
+  out[0] = d.address
+  out[1] = d.kind
+  out[2] = d.regAddrBytes
+  out[3] = d.autoIncrement ? DEV_FLAG_AUTO_INCREMENT : 0
+  out[4] = d.memSize & 0xff
+  out[5] = d.memSize >> 8
+  out.set(encodeTiming(d.timing), 6)
+  return out
+}
+
+export function encodeSetTiming(address: number, timing: I2cTiming): Uint8Array {
+  const out = new Uint8Array(25)
+  out[0] = address
+  out.set(encodeTiming(timing), 1)
+  return out
+}
+
+export function encodeMemWrite(address: number, space: number, offset: number, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(4 + data.length)
+  out[0] = address
+  out[1] = space
+  out[2] = offset & 0xff
+  out[3] = offset >> 8
+  out.set(data, 4)
+  return out
+}
+
+export const ALWAYS_READ = 0xffffffff
+
+export function encodeMemRead(address: number, space: number, offset: number, length: number, ifNotSeq = ALWAYS_READ): Uint8Array {
+  const out = new Uint8Array(10)
+  const v = view(out)
+  out[0] = address
+  out[1] = space
+  v.setUint16(2, offset, true)
+  v.setUint16(4, length, true)
+  v.setUint32(6, ifNotSeq >>> 0, true)
+  return out
+}
+
+export function decodeHello(data: Uint8Array): BridgeInfo {
+  if (data.length < 24) throw new Error('HELLO response is too short')
+  const v = view(data)
+  return {
+    protocol: data[0],
+    firmware: `${data[1]}.${data[2]}`,
+    chip: data[3],
+    cpuMhz: v.getUint16(4, true),
+    sdaPin: data[6],
+    sclPin: data[7],
+    maxPayload: v.getUint16(8, true),
+    maxMemory: v.getUint16(10, true),
+    maxDevices: data[12],
+    kinds: data[13],
+    baud: v.getUint32(14, true),
+    ticksPerUs: v.getUint32(18, true),
+    maxAtomicWrite: v.getUint16(22, true)
+  }
+}
+
+export function decodeStats(data: Uint8Array): BridgeStats {
+  if (data.length < 22) throw new Error('GET_STATS response is too short')
+  const v = view(data)
+  const devices: BridgeDeviceStats[] = []
+  for (let i = 0, at = 22; i < data[21] && at + 22 <= data.length; i++, at += 22) {
+    devices.push({
+      address: data[at],
+      online: data[at + 1] !== 0,
+      seq: v.getUint32(at + 2, true),
+      transactions: v.getUint32(at + 6, true),
+      bytesWritten: v.getUint32(at + 10, true),
+      bytesRead: v.getUint32(at + 14, true),
+      busyNacks: v.getUint32(at + 18, true)
+    })
+  }
+  return {
+    starts: v.getUint32(0, true),
+    addrNacks: v.getUint32(4, true),
+    timeouts: v.getUint32(8, true),
+    traceDropped: v.getUint32(12, true),
+    uptimeMs: v.getUint32(16, true),
+    traceOn: data[20] !== 0,
+    devices
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// bus trace
+// ---------------------------------------------------------------------------------------------------------------
+
+/** One addressed part of a bus transaction, from a (repeated) START to the next START or STOP. */
+export interface I2cTraceRecord {
+  id: number
+  /** Microseconds since the bridge started. */
+  timeUs: number
+  address: number
+  read: boolean
+  /** Whether a simulated device acknowledged the address. */
+  acked: boolean
+  bytes: number[]
+  /** For reads: the master did not acknowledge the last byte (the normal end of a read). */
+  lastNacked: boolean
+  end: 'stop' | 'restart' | 'timeout' | 'open'
+}
+
+const TR_START = 1
+const TR_WRITE = 2
+const TR_READ = 3
+const TR_STOP = 4
+const TR_TIMEOUT = 5
+const TRACE_MAX_BYTES = 2048
+
+/** Turns the trace entries of EVT_TRACE frames into records. Entries may be split over frames arbitrarily. */
+export class TraceDecoder {
+  private current: I2cTraceRecord | null = null
+  private expectTime = false
+  private nextId = 1
+  /** High part of the time, which the bridge sends as a wrapping 32-bit count of 256-tick units. */
+  private timeHigh = 0
+  private lastRaw = 0
+  dropped = 0
+
+  constructor(private ticksPerUs: number) {}
+
+  /** Payload of an EVT_TRACE frame. Returns the records that are complete. */
+  feed(payload: Uint8Array): I2cTraceRecord[] {
+    const v = view(payload)
+    const done: I2cTraceRecord[] = []
+    if (payload.length >= 4) this.dropped = v.getUint32(0, true)
+    for (let at = 4; at + 4 <= payload.length; at += 4) {
+      const entry = v.getUint32(at, true)
+      if (this.expectTime) {
+        this.expectTime = false
+        if (entry < this.lastRaw) this.timeHigh += 0x1_0000_0000
+        this.lastRaw = entry
+        if (this.current) this.current.timeUs = ((this.timeHigh + entry) * 256) / this.ticksPerUs
+        continue
+      }
+      const type = entry >>> 24
+      const ack = ((entry >>> 16) & 1) === 1
+      const data = entry & 0xff
+      if (type === TR_START) {
+        if (this.current) {
+          this.current.end = 'restart'
+          done.push(this.current)
+        }
+        this.current = { id: this.nextId++, timeUs: 0, address: data >> 1, read: (data & 1) === 1, acked: ack, bytes: [], lastNacked: false, end: 'open' }
+        this.expectTime = true
+      } else if (type === TR_WRITE || type === TR_READ) {
+        if (this.current && this.current.bytes.length < TRACE_MAX_BYTES) this.current.bytes.push(data)
+        if (this.current && type === TR_READ) this.current.lastNacked = !ack
+      } else if (type === TR_STOP || type === TR_TIMEOUT) {
+        if (this.current) {
+          this.current.end = type === TR_STOP ? 'stop' : 'timeout'
+          done.push(this.current)
+          this.current = null
+        }
+      }
+    }
+    return done
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// client
+// ---------------------------------------------------------------------------------------------------------------
+
+export interface BridgeResponse {
+  status: number
+  data: Uint8Array
+}
+
+export class BridgeError extends Error {
+  constructor(
+    message: string,
+    public status: number | null
+  ) {
+    super(message)
+  }
+}
+
+/**
+ * Request / response on top of a byte stream. Requests are sent one at a time, in the order they were made;
+ * the bridge answers each before it reads the next one.
+ */
+export class BridgeClient {
+  private parser = new BridgeParser()
+  private seq = 0
+  private queue: Promise<unknown> = Promise.resolve()
+  private waiting: { cmd: number; seq: number; resolve: (r: BridgeResponse) => void } | null = null
+  private closed = false
+  onEvent: (frame: BridgeFrame) => void = () => undefined
+
+  constructor(private write: (bytes: Uint8Array) => void) {}
+
+  feed(data: Uint8Array): void {
+    for (const frame of this.parser.feed(data)) {
+      const w = this.waiting
+      if (frame.cmd & 0x80) {
+        if (w && frame.cmd === (w.cmd | 0x80) && frame.seq === w.seq && frame.payload.length > 0) {
+          this.waiting = null
+          w.resolve({ status: frame.payload[0], data: frame.payload.slice(1) })
+        }
+      } else this.onEvent(frame)
+    }
+  }
+
+  /** Fails every pending and future request. */
+  close(): void {
+    this.closed = true
+  }
+
+  /** Sends a request and waits for its response, whatever its status. */
+  raw(cmd: number, payload: Uint8Array = new Uint8Array(0), timeoutMs = 2500): Promise<BridgeResponse> {
+    const run = (): Promise<BridgeResponse> =>
+      new Promise<BridgeResponse>((resolve, reject) => {
+        if (this.closed) return reject(new BridgeError('The bridge is not connected', null))
+        const seq = (this.seq = (this.seq + 1) & 0xff)
+        const timer = setTimeout(() => {
+          this.waiting = null
+          reject(new BridgeError('The bridge did not answer', null))
+        }, timeoutMs)
+        this.waiting = {
+          cmd,
+          seq,
+          resolve: (r) => {
+            clearTimeout(timer)
+            resolve(r)
+          }
+        }
+        this.write(encodeFrame(cmd, seq, payload))
+      })
+    const result = this.queue.then(run, run)
+    this.queue = result.catch(() => undefined)
+    return result
+  }
+
+  /** Like raw(), but any status other than OK (or one of `accept`) is an error. */
+  async request(cmd: number, payload?: Uint8Array, accept: number[] = [], timeoutMs?: number): Promise<BridgeResponse> {
+    const r = await this.raw(cmd, payload, timeoutMs)
+    if (r.status !== Status.OK && !accept.includes(r.status)) throw new BridgeError(`Bridge: ${statusText(r.status)}`, r.status)
+    return r
+  }
+
+  async hello(timeoutMs = 400): Promise<BridgeInfo> {
+    return decodeHello((await this.request(Cmd.HELLO, undefined, [], timeoutMs)).data)
+  }
+
+  async stats(): Promise<BridgeStats> {
+    return decodeStats((await this.request(Cmd.GET_STATS)).data)
+  }
+
+  /** Consistent copy of device memory: never a mix of two states. Null when the memory still has generation `ifNotSeq`. */
+  async readMemory(address: number, offset: number, length: number, ifNotSeq = ALWAYS_READ, space: number = MemSpace.MEMORY): Promise<{ seq: number; data: Uint8Array } | null> {
+    const r = await this.request(Cmd.MEM_READ, encodeMemRead(address, space, offset, length, ifNotSeq), [Status.NOT_MODIFIED])
+    if (r.status === Status.NOT_MODIFIED) return null
+    return { seq: view(r.data).getUint32(0, true), data: r.data.slice(4) }
+  }
+
+  /**
+   * Writes device memory. Up to `chunk` bytes (BridgeInfo.maxAtomicWrite) are applied as one piece between two bus
+   * transactions; a longer write is split, so the I2C master may see it half done.
+   */
+  async writeMemory(address: number, offset: number, data: Uint8Array, chunk: number, space: number = MemSpace.MEMORY): Promise<void> {
+    for (let at = 0; at < data.length; at += chunk) {
+      await this.request(Cmd.MEM_WRITE, encodeMemWrite(address, space, offset + at, data.subarray(at, Math.min(data.length, at + chunk))))
+    }
+  }
+}

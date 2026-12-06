@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { AdsbSimStatus } from '@shared/adsb'
+import type { I2cMemorySnapshot, I2cSimStatus, I2cTraceRecord } from '@shared/i2cDevices'
 import type { MspDebugApi, SessionStatus, WireEntry } from '@shared/types'
 
 function subscribe<T>(channel: string, cb: (value: T) => void): () => void {
@@ -33,7 +34,17 @@ const api: MspDebugApi = {
   adsbSetVehicles: (vehicles) => ipcRenderer.invoke('adsb:vehicles', vehicles),
   adsbResetPositions: () => ipcRenderer.invoke('adsb:reset'),
   adsbStatus: () => ipcRenderer.invoke('adsb:status'),
-  onAdsbStatus: (cb) => subscribe<AdsbSimStatus>('adsb:status', cb)
+  onAdsbStatus: (cb) => subscribe<AdsbSimStatus>('adsb:status', cb),
+  i2cStart: (settings, devices) => ipcRenderer.invoke('i2c:start', settings, devices),
+  i2cStop: () => ipcRenderer.invoke('i2c:stop'),
+  i2cSetDevices: (devices) => ipcRenderer.invoke('i2c:devices', devices),
+  i2cSetTrace: (on) => ipcRenderer.invoke('i2c:trace', on),
+  i2cWriteMemory: (id, offset, data) => ipcRenderer.invoke('i2c:write', id, offset, data),
+  i2cStatus: () => ipcRenderer.invoke('i2c:status'),
+  i2cMemory: () => ipcRenderer.invoke('i2c:memory'),
+  onI2cStatus: (cb) => subscribe<I2cSimStatus>('i2c:status', cb),
+  onI2cMemory: (cb) => subscribe<I2cMemorySnapshot>('i2c:memory', cb),
+  onI2cTrace: (cb) => subscribe<I2cTraceRecord[]>('i2c:trace', cb)
 }
 
 contextBridge.exposeInMainWorld('mspDebug', api)

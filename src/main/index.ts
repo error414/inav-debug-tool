@@ -3,9 +3,11 @@ import { join, basename } from 'node:path'
 import { promises as fs } from 'node:fs'
 import { SerialPort } from 'serialport'
 import type { AdsbSimSettings, AdsbVehicleConfig } from '@shared/adsb'
+import type { I2cDeviceConfig, I2cSimSettings } from '@shared/i2cDevices'
 import { AdsbSimulator } from './adsbSim'
 import { Capture } from './capture'
 import { readCustomDefinitions, reloadDefs } from './definitions'
+import { I2cSimulator } from './i2cSim'
 import { McpHost } from './mcp'
 import { ProxySession } from './proxy'
 import type { CustomDefinitions, FcLinkConfig, InjectRequest, McpSettings, PortInfo, SessionConfig } from '@shared/types'
@@ -31,6 +33,12 @@ const debugSession = new ProxySession({
 })
 
 const adsb = new AdsbSimulator((status) => win?.webContents.send('adsb:status', status))
+
+const i2c = new I2cSimulator({
+  status: (status) => win?.webContents.send('i2c:status', status),
+  memory: (snapshot) => win?.webContents.send('i2c:memory', snapshot),
+  trace: (records) => win?.webContents.send('i2c:trace', records)
+})
 
 const mcp = new McpHost({ session, capture })
 const mcpSettingsPath = (): string => join(app.getPath('userData'), 'mcp.json')
@@ -98,6 +106,21 @@ function registerIpc(): void {
   ipcMain.handle('adsb:vehicles', (_e, vehicles: AdsbVehicleConfig[]) => adsb.setVehicles(vehicles))
   ipcMain.handle('adsb:reset', () => adsb.resetPositions())
   ipcMain.handle('adsb:status', () => adsb.status())
+
+  ipcMain.handle('i2c:start', (_e, settings: I2cSimSettings, devices: I2cDeviceConfig[]) => i2c.start(settings, devices))
+  ipcMain.handle('i2c:stop', () => i2c.stop())
+  ipcMain.handle('i2c:devices', (_e, devices: I2cDeviceConfig[]) => i2c.setDevices(devices))
+  ipcMain.handle('i2c:trace', (_e, on: boolean) => i2c.setTrace(on))
+  ipcMain.handle('i2c:write', async (_e, id: string, offset: number, data: Uint8Array) => {
+    try {
+      await i2c.writeMemory(id, offset, data)
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+  ipcMain.handle('i2c:status', () => i2c.status())
+  ipcMain.handle('i2c:memory', () => i2c.memory())
 
   ipcMain.handle('file:save', async (_e, defaultName: string, content: string): Promise<boolean> => {
     if (!win) return false
@@ -177,5 +200,6 @@ void app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   adsb.stop()
+  i2c.stop()
   void Promise.all([session.stop(), debugSession.stop(), mcp.stop()]).finally(() => app.quit())
 })
