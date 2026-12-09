@@ -20,14 +20,19 @@ import {
   Status,
   TraceDecoder,
   encodeMeasure,
+  encodePaging,
   encodeReadClear,
+  encodeRegWidth,
+  encodeWriteClear,
   type BridgeFrame
 } from '@shared/i2cBridge'
-import { buildResetImage, buildWriteMask, decodePcf8574, defaultGenerator, deviceFaults, deviceParamsAt, deviceType, hasGenerators, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
+import { buildResetImage, buildWriteMask, decodePcf8574, defaultGenerator, deviceFaults, deviceParamsAt, deviceType, hasGenerators, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, oledMemSize, oledRamSize, SH1106_GEOMETRY, SH1107_GEOMETRY, SSD1306_GEOMETRY, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
 import { BMP280_NEXT, BMP280_REG, bmp280Behaviour, bmp280Compensate, bmp280MeasureUs, bmp280Raw, decodeBmp280 } from '@shared/bmp280'
 import { decodeIst8310, IST8310_NEXT, IST8310_REG, ist8310Behaviour, ist8310Raw } from '@shared/ist8310'
 import { airspeedMs, decodeMs4525, ms4525Behaviour, ms4525PressureRaw, ms4525TemperatureRaw } from '@shared/ms4525'
-import { decodeSsd1306State, renderSsd1306, SSD1306_HEIGHT, SSD1306_WIDTH } from '@shared/ssd1306'
+import { decodeLm75, lm75Behaviour, lm75Raw, lm75Temperature } from '@shared/lm75'
+import { decodeOledState, decodeSsd1306State, renderOled, renderSsd1306, SSD1306_HEIGHT, SSD1306_WIDTH } from '@shared/ssd1306'
+import { decodeVl53l0x, VL53L0X_NEXT, VL53L0X_REG, vl53l0xBehaviour, vl53l0xBudgetUs, vl53l0xRangeRaw, vl53l0xResult } from '@shared/vl53l0x'
 
 const ascii = (text: string): Uint8Array => Uint8Array.from(text, (c) => c.charCodeAt(0))
 
@@ -83,7 +88,9 @@ describe('bridge framing', () => {
     v.setUint32(24, 0x01000002, true)
     v.setUint32(32, 77, true)
     const stats = decodeStats(data)
-    expect(stats).toMatchObject({ starts: 1234, timeouts: 2, traceOn: true })
+    expect(stats).toMatchObject({ starts: 1234, timeouts: 2, traceOn: true, listenOnly: false })
+    data[20] = 2
+    expect(decodeStats(data)).toMatchObject({ traceOn: false, listenOnly: true })
     expect(stats.devices).toEqual([{ address: 0x3c, online: true, seq: 0x01000002, transactions: 0, bytesWritten: 77, bytesRead: 0, busyNacks: 0, faultNacks: 0 }])
   })
 
@@ -116,13 +123,27 @@ describe('bus trace', () => {
     const decoder = new TraceDecoder(240)
     // write pointer 0x05 to 0x50, repeated START, read one byte; then an address nobody answers
     const first = decoder.feed(payload([entry(1, true, 0xa0), 937500, entry(2, true, 0x05), entry(1, true, 0xa1)]))
-    expect(first).toEqual([{ id: 1, timeUs: 1_000_000, address: 0x50, read: false, acked: true, bytes: [5], lastNacked: false, end: 'restart' }])
+    expect(first).toEqual([{ id: 1, timeUs: 1_000_000, address: 0x50, read: false, acked: true, foreign: false, bytes: [5], lastNacked: false, end: 'restart' }])
     const rest = decoder.feed(payload([937600, entry(3, false, 0x77), entry(4, false, 0), entry(1, false, 0x44), 940000, entry(5, false, 0)]))
     expect(rest.map((r) => [r.address, r.read, r.acked, r.bytes, r.lastNacked, r.end])).toEqual([
       [0x50, true, true, [0x77], true, 'stop'],
       [0x22, false, false, [], false, 'timeout']
     ])
     expect(Math.round(rest[0].timeUs - first[0].timeUs)).toBe(107)
+  })
+
+  it('tells apart what another device on the bus answered, and sees a byte it refused', () => {
+    const decoder = new TraceDecoder(240)
+    const other = (type: number, data: number): number => ((type << 24) | (3 << 16) | data) >>> 0
+    // a real device at 0x1E: pointer write, read of two bytes; then a write whose second byte it does not take
+    const records = decoder.feed(
+      payload([other(1, 0x3c), 100, entry(2, true, 0x03), other(1, 0x3d), 200, entry(3, true, 0xde), entry(3, false, 0xad), entry(4, false, 0), other(1, 0x3c), 300, entry(2, true, 0x01), entry(2, false, 0x02), entry(4, false, 0)])
+    )
+    expect(records.map((r) => [r.address, r.read, r.acked, r.foreign, r.bytes, r.lastNacked, r.end])).toEqual([
+      [0x1e, false, true, true, [0x03], false, 'restart'],
+      [0x1e, true, true, true, [0xde, 0xad], true, 'stop'],
+      [0x1e, false, true, true, [0x01, 0x02], true, 'stop']
+    ])
   })
 
   it('keeps time running when the 32-bit counter of the bridge wraps', () => {
@@ -307,6 +328,60 @@ describe('SSD1306 picture', () => {
     const px = lit(renderSsd1306(mem))
     expect(px.length).toBe(128 * 32)
     expect(decodeSsd1306State(mem)).toMatchObject({ displayOn: true, entireOn: true, multiplex: 31, comScanDec: true })
+  })
+})
+
+describe('SH1106 and SH1107 picture', () => {
+  const blank = (g: typeof SH1106_GEOMETRY, multiplex: number): Uint8Array => {
+    const mem = new Uint8Array(oledMemSize(g))
+    const s = mem.subarray(oledRamSize(g))
+    s[0] = 1 // display on
+    s[12] = 1 // segment re-map
+    s[13] = 1 // COM scan decrement
+    s[14] = multiplex
+    return mem
+  }
+  const lit = (px: Uint8Array): [number, number][] => {
+    const out: [number, number][] = []
+    px.forEach((v, i) => v && out.push([i % 128, Math.floor(i / 128)]))
+    return out
+  }
+
+  it('describes the three controllers', () => {
+    expect([SSD1306_GEOMETRY, SH1106_GEOMETRY, SH1107_GEOMETRY].map(oledMemSize)).toEqual([SSD1306_MEM_SIZE, 1121, 2113])
+    for (const [id, kind, g] of [['ssd1306', I2cKind.SSD1306, SSD1306_GEOMETRY], ['sh1106', I2cKind.SH1106, SH1106_GEOMETRY], ['sh1107', I2cKind.SH1107, SH1107_GEOMETRY]] as const) {
+      expect(deviceType(id)).toMatchObject({ kind, memSize: oledMemSize(g), oled: g, addresses: [0x3c, 0x3d] })
+    }
+  })
+
+  it('shows the 128 columns in the middle of the 132 an SH1106 keeps', () => {
+    const g = SH1106_GEOMETRY
+    const mem = blank(g, 63)
+    // INAV writes column c of the picture to RAM column c + 2, which re-map stores at segment 131 - (c + 2).
+    mem[1 * 132 + (131 - 2)] = 0x08
+    mem[7 * 132 + (131 - 129)] = 0x80
+    expect(lit(renderOled(mem, g))).toEqual([[0, 11], [127, 63]])
+    // The two columns at either end of the RAM are not connected to the panel.
+    mem.fill(0)
+    mem.set(blank(g, 63).subarray(oledRamSize(g)), oledRamSize(g))
+    for (const segment of [0, 1, 130, 131]) mem[3 * 132 + segment] = 0xff
+    expect(lit(renderOled(mem, g))).toEqual([])
+    expect(decodeOledState(mem, g)).toMatchObject({ displayOn: true, multiplex: 63, unknownLog: [] })
+    expect(() => decodeOledState(mem.subarray(0, 1056), g)).toThrow(/SH1106/)
+  })
+
+  it('shows 16 pages on an SH1107, and half a panel when it is driven like a 128x64 display', () => {
+    const g = SH1107_GEOMETRY
+    const mem = blank(g, 127)
+    mem[9 * 128 + (127 - 2)] = 0x08
+    const px = renderOled(mem, g)
+    expect(px.length).toBe(128 * 128)
+    expect(lit(px)).toEqual([[2, 75]])
+    // What INAV does: multiplex ratio 64, pages 0 to 7. The 64 lines that are driven are the lower ones here.
+    mem.fill(0, 0, oledRamSize(g))
+    mem[oledRamSize(g) + 14] = 63
+    mem[1 * 128 + (127 - 2)] = 0x08
+    expect(lit(renderOled(mem, g))).toEqual([[2, 64 + 11]])
   })
 })
 
@@ -570,6 +645,139 @@ describe('MS4525DO', () => {
   })
 })
 
+describe('VL53L0X', () => {
+  const vl = deviceType('vl53l0x')!
+
+  it('starts with the reference registers of the datasheet, on address 0x29, 1.2 ms after power-on', () => {
+    const mem = buildResetImage(vl)
+    expect([mem[0xc0], mem[0xc1], mem[0xc2], mem[0x51], mem[0x52], mem[0x61], mem[0x62]]).toEqual([0xee, 0xaa, 0x10, 0x00, 0x99, 0x00, 0x00])
+    expect(newI2cDevice(vl, []).address).toBe(0x29)
+    expect(vl.timing.powerOnUs).toBe(1200)
+    expect(decodeVl53l0x(mem)).toMatchObject({ dataReady: false, page: 0, measured: false })
+  })
+
+  it('keeps its registers on pages: memory index = page × 256 + register address', () => {
+    expect(vl).toMatchObject({ kind: I2cKind.REGMAP, regAddrBytes: 1, pageRegister: 0xff, memSize: 8 * 256 + 16 })
+    expect([VL53L0X_REG.STOP_VARIABLE, VL53L0X_REG.INFO_STROBE, VL53L0X_REG.SPAD_INFO, VL53L0X_NEXT]).toEqual([0x191, 0x783, 0x792, 0x800])
+    expect(Array.from(encodePaging(0x29, vl.pageRegister!))).toEqual([0x29, 0xff])
+    expect(Array.from(encodePaging(0x29, null))).toEqual([0x29])
+    const mem = buildResetImage(vl)
+    // What the driver reads during its start-up: a stop variable, a strobe that is not 0, the reference SPADs.
+    expect(mem[VL53L0X_REG.STOP_VARIABLE]).not.toBe(0)
+    expect(mem[VL53L0X_REG.INFO_STROBE]).not.toBe(0)
+    expect(mem[VL53L0X_REG.SPAD_INFO] & 0x7f).toBeGreaterThan(0)
+    const mask = buildWriteMask(vl)
+    // The driver cannot write the strobe to 0, nor the results and the id; everything else is plain memory.
+    expect(mask[VL53L0X_REG.INFO_STROBE] & mem[VL53L0X_REG.INFO_STROBE]).toBe(0)
+    expect([mask[0xc0], mask[0x13], mask[0x14], mask[0x1f], mask[VL53L0X_NEXT], mask[VL53L0X_NEXT + 15]]).toEqual([0, 0, 0, 0, 0, 0])
+    expect([mask[0x00], mask[0x0b], mask[0x20], mask[0xff], mask[0x100], mask[VL53L0X_REG.STOP_VARIABLE]]).toEqual([0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+  })
+
+  it('leaves the ranging to the bridge: start bit, result, interrupt status and its clear command', () => {
+    expect(vl.measure).toEqual({
+      trigger: { register: 0x00, mask: 0x01, value: 0x01 },
+      delayUs: 33000,
+      clear: { register: 0x00, mask: 0x01 },
+      set: { register: 0x13, mask: 0x04 },
+      copy: { to: 0x14, from: 0x800, length: 12 },
+      clearAtStart: true
+    })
+    // The flags byte goes last and only when needed.
+    const encoded = encodeMeasure(0x29, vl.measure!)
+    expect([encoded.length, encoded[23]]).toEqual([24, 0x01])
+    expect(vl.writeClear).toEqual([{ register: 0x0b, mask: 0x01, target: 0x13, targetMask: 0x07 }])
+    expect(Array.from(encodeWriteClear(0x29, vl.writeClear!))).toEqual([0x29, 0x0b, 0, 0x01, 0x13, 0, 0x07])
+    expect(Array.from(encodeWriteClear(0x29, []))).toEqual([0x29])
+  })
+
+  it('keeps the result of the next ranging ready: millimetres, MSB first, behind a "range complete" status', () => {
+    expect([vl53l0xRangeRaw(0), vl53l0xRangeRaw(1234.4), vl53l0xRangeRaw(-5), vl53l0xRangeRaw(20000)]).toEqual([0, 1234, 0, 8190])
+    const result = vl53l0xResult(1234)
+    expect(result).toHaveLength(12)
+    expect([(result[0] & 0x78) >> 3, result[10], result[11]]).toEqual([11, 0x04, 0xd2])
+    const mem = buildResetImage(vl)
+    const writes = vl53l0xBehaviour({ distanceMm: 1234 }, mem)
+    expect(writes).toEqual([{ offset: VL53L0X_NEXT, bytes: result }])
+    mem.set(writes[0].bytes, writes[0].offset)
+    expect(vl53l0xBehaviour({ distanceMm: 1234 }, mem)).toEqual([])
+    // A ranging in progress or a result waiting to be read are the bridge's business.
+    mem[VL53L0X_REG.SYSRANGE_START] = 0x01
+    mem[VL53L0X_REG.RESULT_INTERRUPT_STATUS] = 0x04
+    expect(vl53l0xBehaviour({ distanceMm: 1234 }, mem)).toEqual([])
+    expect(vl53l0xBehaviour({ distanceMm: 300 }, mem).map((w) => w.offset)).toEqual([VL53L0X_NEXT])
+    // What the bridge does at the end: the driver reads 0x1E / 0x1F.
+    mem.copyWithin(VL53L0X_REG.RESULT_RANGE_STATUS, VL53L0X_NEXT, VL53L0X_NEXT + 12)
+    expect(decodeVl53l0x(mem)).toMatchObject({ measured: true, rangeMm: 1234 })
+  })
+
+  it('takes as long as the timing budget the driver has set up', () => {
+    const mem = buildResetImage(vl)
+    // Nothing switched on: only the fixed overheads.
+    expect(vl53l0xBudgetUs(mem)).toBe(1910 + 960)
+    // The default tuning settings every driver loads, with the sequence the API ends up with (DSS, pre-range, final range).
+    mem[VL53L0X_REG.SYSTEM_SEQUENCE_CONFIG] = 0xe8
+    mem[VL53L0X_REG.MSRC_CONFIG_TIMEOUT_MACROP] = 0x25
+    mem[VL53L0X_REG.PRE_RANGE_CONFIG_VCSEL_PERIOD] = 0x06
+    mem.set([0x00, 0x96], VL53L0X_REG.PRE_RANGE_CONFIG_TIMEOUT_MACROP)
+    mem[VL53L0X_REG.FINAL_RANGE_CONFIG_VCSEL_PERIOD] = 0x04
+    mem.set([0x01, 0xfe], VL53L0X_REG.FINAL_RANGE_CONFIG_TIMEOUT_MACROP)
+    const s = decodeVl53l0x(mem)
+    expect(s).toMatchObject({ preRangePclk: 14, finalRangePclk: 10, steps: { tcc: false, dss: true, msrc: false, preRange: true, finalRange: true } })
+    // 14 PCLK: a macro period of 53.384 µs; 38 of them for DSS, 151 for the pre-range step (rounded like the API does).
+    expect([s.msrcUs, s.preRangeUs]).toEqual([2055, 8087])
+    // Final range: (0xFE << 1) + 1 = 509 macro periods less the 151 of the pre-range step, 38.131 µs each at 10 PCLK.
+    expect(s.finalRangeUs).toBe(13669)
+    const budget = vl53l0xBudgetUs(mem)
+    expect(budget).toBe(1910 + 960 + 2 * (2055 + 690) + (8087 + 660) + (13669 + 550))
+    // In the region of the 33 ms the datasheet gives as typical.
+    expect(Math.abs(budget - 33000)).toBeLessThan(2000)
+    // A reference calibration runs none of the timed steps.
+    mem[VL53L0X_REG.SYSTEM_SEQUENCE_CONFIG] = 0x01
+    expect(vl53l0xBudgetUs(mem)).toBe(2870)
+    // Nonsense in the registers does not stop the sensor for good.
+    mem[VL53L0X_REG.SYSTEM_SEQUENCE_CONFIG] = 0xff
+    mem.set([0xff, 0xff], VL53L0X_REG.FINAL_RANGE_CONFIG_TIMEOUT_MACROP)
+    mem.set([0x0f, 0xff], VL53L0X_REG.PRE_RANGE_CONFIG_TIMEOUT_MACROP)
+    expect(vl53l0xBudgetUs(mem)).toBeLessThanOrEqual(1_000_000)
+  })
+})
+
+describe('LM75', () => {
+  const lm = deviceType('lm75')!
+
+  it('packs half degrees into the top 9 bits, MSB first, and stops at the range of the part', () => {
+    expect([lm75Raw(25), lm75Raw(25.5), lm75Raw(0), lm75Raw(-0.5), lm75Raw(-25), lm75Raw(-55), lm75Raw(125), lm75Raw(300)]).toEqual([[0x19, 0x00], [0x19, 0x80], [0x00, 0x00], [0xff, 0x80], [0xe7, 0x00], [0xc9, 0x00], [0x7d, 0x00], [0x7d, 0x00]])
+    for (const t of [-55, -0.5, 0, 0.5, 21.5, 125]) expect(lm75Temperature(...(lm75Raw(t) as [number, number]))).toBe(t)
+    // What INAV computes, in tenths of a degree: (int8)byte0 * 10 + (byte1 >> 7) * 5.
+    const [msb, lsb] = lm75Raw(-10.5)
+    expect(((msb << 24) >> 24) * 10 + (lsb >> 7) * 5).toBe(-105)
+  })
+
+  it('has two bytes of memory per register and the power-on thresholds 80 and 75 °C', () => {
+    expect(lm).toMatchObject({ kind: I2cKind.REGMAP, memSize: 8, regAddrBytes: 1, autoIncrement: true, registerBytes: 2 })
+    expect(Array.from(encodeRegWidth(0x48, lm.registerBytes!))).toEqual([0x48, 2])
+    expect(newI2cDevice(lm, []).address).toBe(0x48)
+    const mem = buildResetImage(lm)
+    expect(decodeLm75(mem)).toMatchObject({ shutdown: false, interruptMode: false, osActiveHigh: false, faultQueue: 1, thystC: 75, tosC: 80 })
+    // Temperature read-only, 5 configuration bits, its second byte not there, thresholds writable.
+    expect(Array.from(buildWriteMask(lm))).toEqual([0, 0, 0x1f, 0, 0xff, 0xff, 0xff, 0xff])
+  })
+
+  it('follows the temperature set in the app, except in shutdown', () => {
+    const mem = buildResetImage(lm)
+    const writes = lm75Behaviour({ temperatureC: 36.5 }, mem)
+    expect(writes).toEqual([{ offset: 0, bytes: [0x24, 0x80] }])
+    mem.set(writes[0].bytes, 0)
+    expect(lm75Behaviour({ temperatureC: 36.5 }, mem)).toEqual([])
+    expect(decodeLm75(mem).temperatureC).toBe(36.5)
+    mem[2] = 0x19 // shutdown, fault queue 6
+    expect(lm75Behaviour({ temperatureC: -5 }, mem)).toEqual([])
+    expect(decodeLm75(mem)).toMatchObject({ shutdown: true, faultQueue: 6, temperatureC: 36.5 })
+    mem[2] = 0x18
+    expect(lm75Behaviour({ temperatureC: -5 }, mem)).toEqual([{ offset: 0, bytes: [0xfb, 0x00] }])
+  })
+})
+
 // ---------------------------------------------------------------------------------------------------------------
 // The app's client against the real firmware code, built for the PC with a simulated bus and flight controller:
 //   cd firmware && pio run -e sim
@@ -594,8 +802,8 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
 
   it('answers HELLO', async () => {
     const info = await client.hello(2000)
-    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.6' })
-    expect(info.kinds).toBeGreaterThan(I2cKind.SSD1306)
+    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.11' })
+    expect(info.kinds).toBeGreaterThan(I2cKind.SH1107)
   })
 
   it('simulates an SSD1306 the flight controller draws on, and hands over whole frames', async () => {
@@ -775,6 +983,79 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x28))
   }, 15000)
 
+  it('simulates a VL53L0X: register pages, a ranging timed by the bridge, the interrupt cleared by command', async () => {
+    const vl = deviceType('vl53l0x')!
+    const info = await client.hello()
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x29, kind: vl.kind, regAddrBytes: 1, autoIncrement: true, memSize: vl.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(vl), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x29, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(vl)
+    for (const run of nonDefaultRuns(image, 0x00, info.maxAtomicWrite)) await client.writeMemory(0x29, run.offset, run.bytes, info.maxAtomicWrite)
+    await client.request(Cmd.DEV_PAGING, encodePaging(0x29, vl.pageRegister!))
+    await client.request(Cmd.DEV_WRITE_CLEAR, encodeWriteClear(0x29, vl.writeClear!))
+    await client.request(Cmd.DEV_MEASURE, encodeMeasure(0x29, vl.measure!))
+    for (const w of vl53l0xBehaviour({ distanceMm: 1234 }, image)) await client.writeMemory(0x29, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x29, 1))
+    // Ten times a second the simulated flight controller reads the last result, clears the interrupt and starts the
+    // next ranging the way INAV does: 0x80, page 1, 0x00 = 0, stop variable, 0x00 = 1, page 0, 0x80, start.
+    // Nobody on this side touches the registers: every state seen here was made by the bridge.
+    const seen = { ready: false, cleared: false }
+    const deadline = Date.now() + 8000
+    let mem = image
+    while (!(seen.ready && seen.cleared) && Date.now() < deadline) {
+      mem = (await client.readMemory(0x29, 0, vl.memSize))!.data
+      const s = decodeVl53l0x(mem)
+      // The start bit never stays set: the bridge takes it back within the write that sets it.
+      expect(mem[VL53L0X_REG.SYSRANGE_START] & 0x01).toBe(0)
+      if (s.dataReady) {
+        expect(s).toMatchObject({ measured: true, rangeMm: 1234 })
+        seen.ready = true
+      } else if (seen.ready) seen.cleared = true
+    }
+    expect(seen).toEqual({ ready: true, cleared: true })
+    // The writes on page 1 went to page 1: 0x00 = 1 there is not a start, and the stop variable is where it was.
+    while (mem[VL53L0X_REG.PAGE_SELECT] !== 0 && Date.now() < deadline) mem = (await client.readMemory(0x29, 0, vl.memSize))!.data
+    expect([mem[VL53L0X_REG.PAGE_SELECT], mem[0x100], mem[VL53L0X_REG.STOP_VARIABLE], mem[0x91], mem[VL53L0X_REG.SYSTEM_INTERRUPT_CLEAR]]).toEqual([0, 0x01, image[VL53L0X_REG.STOP_VARIABLE], 0x00, 0x01])
+    // A new distance, set the way the app does it, comes back from the next ranging.
+    for (const w of vl53l0xBehaviour({ distanceMm: 87 }, mem)) await client.writeMemory(0x29, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    let range = 0
+    while (range !== 87 && Date.now() < deadline) range = decodeVl53l0x((await client.readMemory(0x29, 0, vl.memSize))!.data).rangeMm
+    expect(range).toBe(87)
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x29))
+  }, 15000)
+
+  it('simulates an LM75: two-byte registers behind a one-byte pointer', async () => {
+    const lm = deviceType('lm75')!
+    const info = await client.hello()
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x48, kind: lm.kind, regAddrBytes: 1, autoIncrement: true, memSize: lm.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(lm), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x48, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(lm)
+    for (const run of nonDefaultRuns(image, 0x00, info.maxAtomicWrite)) await client.writeMemory(0x48, run.offset, run.bytes, info.maxAtomicWrite)
+    await client.request(Cmd.DEV_REG_WIDTH, encodeRegWidth(0x48, lm.registerBytes!))
+    for (const w of lm75Behaviour({ temperatureC: -10.5 }, image)) await client.writeMemory(0x48, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    const decoder = new TraceDecoder(info.ticksPerUs)
+    const reads: number[][] = []
+    client.onEvent = (frame) => {
+      if (frame.cmd === Cmd.EVT_TRACE) for (const r of decoder.feed(frame.payload)) if (r.address === 0x48 && r.read && r.acked) reads.push(r.bytes)
+    }
+    await client.request(Cmd.TRACE, Uint8Array.of(1))
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x48, 1))
+    // The simulated flight controller reads two bytes from register 0 ten times a second, like INAV.
+    const deadline = Date.now() + 8000
+    while (reads.length < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    expect(reads.length).toBeGreaterThanOrEqual(3)
+    for (const bytes of reads) expect(bytes).toEqual([0xf5, 0x80])
+    // A new temperature, set the way the app does it, is what the next reads return: both bytes together.
+    const mem = (await client.readMemory(0x48, 0, lm.memSize))!.data
+    for (const w of lm75Behaviour({ temperatureC: 40 }, mem)) await client.writeMemory(0x48, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    const before = reads.length
+    while (reads.length < before + 4 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    await client.request(Cmd.TRACE, Uint8Array.of(0))
+    client.onEvent = () => undefined
+    for (const bytes of reads) expect([[0xf5, 0x80], [0x28, 0x00]]).toContainEqual(bytes)
+    expect(reads.at(-1)).toEqual([0x28, 0x00])
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x48))
+  }, 15000)
+
   it('makes a device stay silent at random, as often as asked', async () => {
     const pcf = deviceType('pcf8574')!
     await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x20, kind: pcf.kind, regAddrBytes: 0, autoIncrement: false, memSize: pcf.memSize, timing: pcf.timing }))
@@ -823,8 +1104,8 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     await client.request(Cmd.TRACE, Uint8Array.of(0))
     expect(records.length).toBeGreaterThanOrEqual(40)
     // The simulated flight controller also looks for an I/O expander at 0x20, a barometer at 0x76, a compass at
-    // 0x0E and an airspeed sensor at 0x28; nobody is there, and the trace shows it.
-    const probes = records.filter((r) => [0x20, 0x76, 0x0e, 0x28].includes(r.address))
+    // 0x0E, an airspeed sensor at 0x28, a rangefinder at 0x29 and a thermometer at 0x48; nobody is there, and the trace shows it.
+    const probes = records.filter((r) => [0x20, 0x76, 0x0e, 0x28, 0x29, 0x48].includes(r.address))
     expect(probes.length).toBeGreaterThan(0)
     for (const r of probes) expect(r).toMatchObject({ read: r.address === 0x28, acked: false, bytes: [] })
     // Everything else goes to the display: commands one by one, pixels a page at a time.
@@ -835,4 +1116,76 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     expect(display.find((r) => r.bytes.length === 129)!.bytes[0]).toBe(0x40)
     for (let i = 1; i < records.length; i++) expect(records[i].timeUs).toBeGreaterThan(records[i - 1].timeUs)
   }, 10000)
+
+  it('listens without answering: its own display stays silent, the real EEPROM on the bus is heard', async () => {
+    const info = await client.hello()
+    await client.request(Cmd.RESET)
+    await client.request(Cmd.LISTEN, Uint8Array.of(1))
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x3c, kind: ssd.kind, regAddrBytes: 0, autoIncrement: false, memSize: ssd.memSize, timing: ssd.timing }))
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x3c, 1))
+    const decoder = new TraceDecoder(info.ticksPerUs)
+    const records: ReturnType<TraceDecoder['feed']> = []
+    client.onEvent = (frame) => {
+      if (frame.cmd === Cmd.EVT_TRACE) records.push(...decoder.feed(frame.payload))
+    }
+    await client.request(Cmd.TRACE, Uint8Array.of(1))
+    const heard = (): number => records.filter((r) => r.address === 0x50 && r.read).length
+    let deadline = Date.now() + 5000
+    while (heard() < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    const stats = await client.stats()
+    expect(stats.listenOnly).toBe(true)
+    expect(stats.devices.find((d) => d.address === 0x3c)).toMatchObject({ online: true, transactions: 0 })
+    // The simulated flight controller reads four bytes from register 0 of an EEPROM that is not the bridge's.
+    const eeprom = records.filter((r) => r.address === 0x50)
+    expect(heard()).toBeGreaterThanOrEqual(3)
+    for (const r of eeprom) expect(r).toMatchObject(r.read ? { acked: true, foreign: true, bytes: [0xde, 0xad, 0xbe, 0xef], lastNacked: true, end: 'stop' } : { acked: true, foreign: true, bytes: [0x00], lastNacked: false, end: 'restart' })
+    // It keeps looking for the display, which the bridge has but does not answer for.
+    const display = records.filter((r) => r.address === 0x3c)
+    expect(display.length).toBeGreaterThan(0)
+    for (const r of display) expect(r).toMatchObject({ acked: false, foreign: false, bytes: [] })
+
+    // Listening off: the display is found and drawn on.
+    await client.request(Cmd.LISTEN, Uint8Array.of(0))
+    records.length = 0
+    deadline = Date.now() + 5000
+    while (!records.some((r) => r.address === 0x3c && r.bytes.length === 129) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    expect(records.some((r) => r.address === 0x3c && r.acked && !r.foreign && r.bytes.length === 129)).toBe(true)
+    expect((await client.stats()).listenOnly).toBe(false)
+    await client.request(Cmd.RESET)
+    client.onEvent = () => undefined
+  }, 15000)
+
+  it('simulates an SH1106 and an SH1107 the flight controller takes for what they are', async () => {
+    for (const [id, top] of [['sh1106', 0], ['sh1107', 64]] as const) {
+      const type = deviceType(id)!
+      const g = type.oled!
+      await client.request(Cmd.RESET)
+      // The flight controller has to miss the display it was drawing on, or it would not initialise the next one.
+      await new Promise((r) => setTimeout(r, 600))
+      await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x3c, kind: type.kind, regAddrBytes: 0, autoIncrement: false, memSize: type.memSize, timing: type.timing }))
+      const before = await client.readMemory(0x3c, 0, type.memSize)
+      expect(before!.data.length).toBe(type.memSize)
+      expect(decodeOledState(before!.data, g)).toMatchObject({ displayOn: false, contrast: 0x80, addressingMode: 2, commandCount: 0 })
+      await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x3c, 1))
+
+      let state = decodeOledState(before!.data, g)
+      let data = before!.data
+      const deadline = Date.now() + 8000
+      while ((!state.displayOn || state.dataCount < 2048) && Date.now() < deadline) {
+        const mem = await client.readMemory(0x3c, 0, type.memSize)
+        data = mem!.data
+        state = decodeOledState(data, g)
+      }
+      expect(state).toMatchObject({ displayOn: true, segRemap: true, comScanDec: true, multiplex: 63 })
+      const px = renderOled(data, g, state)
+      const at = (x: number, y: number): number => px[(top + y) * g.width + x]
+      // The frame the flight controller draws is all there: on the SH1106 it wrote two RAM columns further right.
+      for (let x = 0; x < 128; x++) expect(at(x, 0) + at(x, 63)).toBe(2)
+      for (let y = 0; y < 64; y++) expect(at(0, y) + at(127, y)).toBe(2)
+      expect([at(9, 8), at(10, 8), at(11, 8), at(10, 11), at(8, 11), at(12, 11)]).toEqual([1, 1, 1, 1, 0, 0])
+      // An SH1107 driven like a 128x64 display leaves the other half of its panel dark.
+      if (top) expect(px.subarray(0, top * g.width).some((v) => v !== 0)).toBe(false)
+    }
+    await client.request(Cmd.RESET)
+  }, 20000)
 })

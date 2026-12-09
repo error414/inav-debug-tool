@@ -15,6 +15,16 @@ Result SimBus::transfer(const Transfer& t) {
   return job->r;
 }
 
+void SimBus::setPeer(uint8_t addr, Peer peer) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  peers_[addr] = std::move(peer);
+}
+
+void SimBus::removePeer(uint8_t addr) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  peers_.erase(addr);
+}
+
 Result SimBus::write(uint8_t addr, std::vector<uint8_t> bytes, uint32_t hz) {
   Transfer t;
   t.hz = hz;
@@ -74,6 +84,7 @@ void SimBus::step() {
         std::lock_guard<std::mutex> lock(mutex_);
         next = queue_.front();
         queue_.pop_front();
+        jobPeers_ = peers_;
         hasQueued_.store(!queue_.empty());
       }
       begin(next);
@@ -152,15 +163,17 @@ void SimBus::stopCondition() {
 /**
  * Nine clocks. Entered a quarter period into the low phase of SCL and leaves at the same point of the next byte.
  * Write: sends `out`, `done(out, slaveAcked)`. Read: `done(received, masterAck)`.
+ * With `peer` a device that is not the bridge takes the slave's part: it acknowledges a written byte and sends
+ * `out` in a read. It pulls the same wire as the master, so its bits go out through the master's side.
  */
-void SimBus::clockByte(uint8_t out, bool isRead, bool masterAck, std::function<void(uint8_t, bool)> done) {
+void SimBus::clockByte(uint8_t out, bool isRead, bool masterAck, std::function<void(uint8_t, bool)> done, bool peer) {
   shift_ = 0;
   for (int i = 8; i >= 0; i--) {
     const bool ackBit = i == 0;
     // Bits 8..1 are data, bit 0 is the acknowledge.
     bool drive = true;  // released
-    if (!ackBit && !isRead) drive = (out >> (i - 1)) & 1;
-    if (ackBit && isRead) drive = !masterAck;
+    if (!ackBit && (!isRead || peer)) drive = (out >> (i - 1)) & 1;
+    if (ackBit) drive = isRead ? !masterAck : !peer;
     push(MOp::SET_SDA, drive);
     push(MOp::WAIT, tLow_ - tLow_ / 2);
     push(MOp::SET_SCL, 1);
@@ -191,6 +204,9 @@ void SimBus::runSegment(size_t index) {
     return;
   }
   const Segment seg = job_->t.segments[index];
+  const auto found = jobPeers_.find(seg.addr);
+  const bool hasPeer = found != jobPeers_.end();
+  const Peer peer = hasPeer ? found->second : Peer();
   auto nack = [this, index] {
     job_->r.ok = false;
     if (job_->r.nackSegment < 0) job_->r.nackSegment = (int)index;
@@ -202,7 +218,7 @@ void SimBus::runSegment(size_t index) {
     call([this, index] { runSegment(index + 1); });
   };
 
-  clockByte((uint8_t)(seg.addr << 1 | (seg.read ? 1 : 0)), false, false, [this, index, seg, nack, next](uint8_t, bool acked) {
+  auto addressed = [this, index, seg, nack, next, hasPeer, peer](uint8_t, bool acked) {
     if (!acked && index == 0 && tick_.load() - job_->r.startTick < job_->t.retryForTicks) {
       job_->r.attempts++;
       stopCondition();
@@ -215,30 +231,32 @@ void SimBus::runSegment(size_t index) {
     if (seg.read) {
       auto remaining = std::make_shared<uint32_t>(seg.readLen);
       auto loop = std::make_shared<std::function<void()>>();
-      *loop = [this, remaining, loop, next] {
+      *loop = [this, seg, remaining, loop, next, hasPeer, peer] {
         if (*remaining == 0) return next();
         const bool last = *remaining == 1;
-        clockByte(0xFF, true, !last, [this, remaining, loop](uint8_t value, bool) {
+        const uint8_t sent = hasPeer && !peer.readData.empty() ? peer.readData[(seg.readLen - *remaining) % peer.readData.size()] : 0xFF;
+        clockByte(sent, true, !last, [this, remaining, loop](uint8_t value, bool) {
           job_->r.data.push_back(value);
           (*remaining)--;
           (*loop)();
-        });
+        }, hasPeer);
       };
       (*loop)();
     } else {
       auto pos = std::make_shared<size_t>(0);
       auto loop = std::make_shared<std::function<void()>>();
-      *loop = [this, seg, pos, loop, nack, next] {
+      *loop = [this, seg, pos, loop, nack, next, hasPeer, peer] {
         if (*pos >= seg.write.size()) return next();
         clockByte(seg.write[*pos], false, false, [pos, loop, nack](uint8_t, bool acked) {
           if (!acked) return nack();
           (*pos)++;
           (*loop)();
-        });
+        }, hasPeer && *pos < peer.writeAcks);
       };
       (*loop)();
     }
-  });
+  };
+  clockByte((uint8_t)(seg.addr << 1 | (seg.read ? 1 : 0)), false, false, addressed, hasPeer);
 }
 
 void SimBus::finish() {

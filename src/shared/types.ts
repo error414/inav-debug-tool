@@ -125,6 +125,7 @@ export interface MspDebugApi {
   /** Updates the simulated devices, also while the simulator is running. */
   i2cSetDevices(devices: I2cDeviceConfig[]): Promise<I2cSimStatus>
   i2cSetTrace(on: boolean): Promise<I2cSimStatus>
+  i2cSetListenOnly(on: boolean): Promise<I2cSimStatus>
   /** Writes memory of a simulated device; the flight controller never reads a half-written value. */
   i2cWriteMemory(id: string, offset: number, data: Uint8Array): Promise<{ ok: boolean; error?: string }>
   i2cStatus(): Promise<I2cSimStatus>

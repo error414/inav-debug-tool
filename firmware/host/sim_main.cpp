@@ -2,8 +2,12 @@
 // a pretend flight controller on it. Talks the UART protocol on stdin / stdout, so the app can be developed
 // and tested without an ESP32 (see tcp-bridge.mjs for a way to reach it over TCP).
 //
-// The pretend flight controller looks for an SSD1306 at 0x3C / 0x3D, initialises it and keeps drawing;
-// it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, an IST8310 at 0x0E and an MS4525DO at 0x28 when they are there.
+// The pretend flight controller looks for an OLED display at 0x3C / 0x3D, initialises it and keeps drawing; like
+// INAV it takes the controller for an SH1106 by the status byte and then writes two columns further right;
+// it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28
+// and a VL53L0X at 0x29 when they are there, and reads the temperature of an LM75 at 0x48.
+// One device on the bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from,
+// so that there is something to listen to.
 //   sim [--no-fc]
 #include <chrono>
 #include <cstdio>
@@ -55,11 +59,15 @@ static void setPixel(uint8_t* fb, int x, int y) {
   if (x >= 0 && x < 128 && y >= 0 && y < 64) fb[(y >> 3) * 128 + x] |= (uint8_t)(1 << (y & 7));
 }
 
+constexpr uint8_t REAL_EEPROM = 0x50;
+
 /** What a flight controller does with an OLED: probe, initialise, redraw a few times a second. */
 static void flightController() {
   using namespace std::chrono_literals;
   uint32_t frame = 0;
   while (bus.alive()) {
+    // The real EEPROM is read whether there is a display or not.
+    bus.read(REAL_EEPROM, {0x00}, 4);
     uint8_t addr = 0;
     for (uint8_t a : {0x3C, 0x3D})
       if (!addr && bus.write(a, {0x80, 0xAE}).ok) addr = a;
@@ -67,6 +75,9 @@ static void flightController() {
       std::this_thread::sleep_for(200ms);
       continue;
     }
+    // The low nibble of the status byte is 8 on an SH1106: 132 columns of RAM, the panel starts at column 2.
+    const sim::Result status = bus.read(addr, {}, 1);
+    const uint8_t firstCol = status.ok && (status.data[0] & 0x0F) == 0x08 ? 2 : 0;
     bool ok = true;
     for (uint8_t c : {0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40, 0x8D, 0x14, 0x20, 0x02, 0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF})
       ok = ok && bus.write(addr, {0x80, c}).ok;
@@ -92,7 +103,7 @@ static void flightController() {
         for (int y = 50; y < 58; y++) setPixel(fb, bx + x, y);
 
       for (int page = 0; page < 8 && ok; page++) {
-        for (uint8_t c : {(uint8_t)(0xB0 | page), (uint8_t)0x00, (uint8_t)0x10}) ok = ok && bus.write(addr, {0x80, c}).ok;
+        for (uint8_t c : {(uint8_t)(0xB0 | page), firstCol, (uint8_t)0x10}) ok = ok && bus.write(addr, {0x80, c}).ok;
         std::vector<uint8_t> data(129);
         data[0] = 0x40;
         std::memcpy(data.data() + 1, fb + page * 128, 128);
@@ -123,6 +134,30 @@ static void flightController() {
         twice.segments = {rd, rd};
         bus.transfer(twice);
       }
+      // A laser rangefinder, if there is one: the result of the last round is read and its interrupt taken back,
+      // then a single ranging is started the way INAV does it, stop variable on register page 1 included.
+      {
+        const sim::Result id = bus.read(0x29, {0xC0}, 1);
+        if (id.ok && id.data[0] == 0xEE) {
+          const sim::Result st = bus.read(0x29, {0x13}, 1);
+          if (st.ok && (st.data[0] & 0x07)) {
+            bus.read(0x29, {0x1E}, 2);
+            bus.write(0x29, {0x0B, 0x01});
+          }
+          bus.write(0x29, {0x80, 0x01});
+          bus.write(0x29, {0xFF, 0x01});
+          bus.write(0x29, {0x00, 0x00});
+          const sim::Result stop = bus.read(0x29, {0x91}, 1);
+          bus.write(0x29, {0x91, stop.ok ? stop.data[0] : (uint8_t)0});
+          bus.write(0x29, {0x00, 0x01});
+          bus.write(0x29, {0xFF, 0x00});
+          bus.write(0x29, {0x80, 0x00});
+          bus.write(0x29, {0x00, 0x01});
+        }
+      }
+      // A temperature sensor, if there is one: the two bytes of its temperature register, as INAV reads an LM75.
+      bus.read(0x48, {0x00}, 2);
+      bus.read(REAL_EEPROM, {0x00}, 4);
       frame++;
       std::this_thread::sleep_for(100ms);
     }
@@ -140,6 +175,10 @@ int main(int argc, char** argv) {
 
   static const Platform platform = {stdoutWrite, host::millisNow, host::relax, 0, 0, 0, 0, 0};
   static Bridge link(engine, platform);
+
+  sim::Peer eeprom;
+  eeprom.readData = {0xDE, 0xAD, 0xBE, 0xEF};
+  bus.setPeer(REAL_EEPROM, eeprom);
 
   std::thread i2cCore([] { engine.run(); });
   std::thread fc;

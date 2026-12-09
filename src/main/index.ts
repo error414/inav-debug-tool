@@ -111,6 +111,7 @@ function registerIpc(): void {
   ipcMain.handle('i2c:stop', () => i2c.stop())
   ipcMain.handle('i2c:devices', (_e, devices: I2cDeviceConfig[]) => i2c.setDevices(devices))
   ipcMain.handle('i2c:trace', (_e, on: boolean) => i2c.setTrace(on))
+  ipcMain.handle('i2c:listen', (_e, on: boolean) => i2c.setListenOnly(on))
   ipcMain.handle('i2c:write', async (_e, id: string, offset: number, data: Uint8Array) => {
     try {
       await i2c.writeMemory(id, offset, data)

@@ -7,7 +7,7 @@ A desktop toolbox for debugging INAV. On startup you pick a mode:
 - **Debug log** – a standalone view of the firmware log (`MSP_DEBUGMSG`) with a single connection to the flight controller,
   an equivalent of `dbg-tool`.
 - **Device simulator** – simulates a peripheral connected to the flight controller: an **ADS-B receiver** on a UART,
-  or **I2C devices** (an SSD1306 display, a PCF8574 I/O expander, a BMP280 barometer, an IST8310 compass, an MS4525DO airspeed sensor) through an ESP32 bridge.
+  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280 barometer, an IST8310 compass, an MS4525DO airspeed sensor, a VL53L0X laser rangefinder, an LM75 temperature sensor) through an ESP32 bridge.
 
 ```
 INAV Configurator  ──TCP/UDP──►  MSP pass-through  ──COM port──►  Flight controller
@@ -80,9 +80,24 @@ devices to be, mirrors their memory and can change it at any time.
 Reads and writes are atomic in both directions: a memory write from the app is applied between two bus transactions,
 and the app always receives the device memory as it was between two transactions, never half of an update.
 
+**Listen only** (bridge firmware 0.10) turns the bridge into a passive sniffer: it answers for none of the devices
+and never touches the bus. Wired in parallel to a real sensor on the flight controller's bus (SDA, SCL, GND), it shows
+in the **Bus** log what the driver sends and what the real part answers – the reference to check a virtual device
+against. Without it the bridge follows the transactions of other devices on the bus as well; the log marks them
+"other device". Before switching it off, unplug a real device that shares its address with a simulated one.
+
 **SSD1306**: the bridge interprets the display commands and keeps the display RAM; the app shows the picture the
 module would show (segment re-map, COM scan direction, start line, offset, multiplex ratio, inversion, sleep) and the
 state of the controller. On the INAV side the OLED is driven by the `DASHBOARD` feature, on targets built with it.
+
+**SH1106, SH1107** (bridge firmware 0.11): the other two controllers the INAV display driver knows. INAV has one
+driver for a 128×64 picture at 0x3C; it reads the status byte and takes the controller for an SH1106 when the low
+nibble is 8, for an SH1107 when it is 7 or 15, and for an SSD1306 otherwise (SSD1309 is in its list but never
+detected, it is driven as an SSD1306). The simulated controllers answer accordingly. The **SH1106** keeps 132 columns
+of display RAM of which the panel shows columns 2-129, so INAV writes two columns further right; with the wrong
+controller detected the picture would be shifted by two columns. The **SH1107** drives a 128×128 panel; INAV only
+detects it and still draws 128×64 with a multiplex ratio of 64, so half of the panel stays dark. INAV initialises all
+of them with the SSD1306 sequence, so the SH controllers list a few command bytes they do not know (0xD4, 0x80, 0x8D).
 
 **PCF8574 / PCF8574T** (addresses 0x20-0x27): the app shows the eight pins – what the flight controller wrote, and
 the resulting level it reads back. Each pin has a switch that pulls it low from outside, like a button or a sensor
@@ -123,6 +138,26 @@ used by Honeywell HSC / SSC / ABP sensors. The transfer function, addresses and 
 the datasheet and of the open-source drivers, not checked against the document; the fault status and the sleep-mode
 variants of the part are not simulated.
 
+**VL53L0X** (address 0x29): set the distance of the target in millimetres. A single ranging the flight controller
+starts (bit 0 of `SYSRANGE_START`) takes the timing budget it has configured – the app works it out from the sequence
+steps and timeouts in the registers, about 33 ms with the usual setup – then the range appears in 0x1E / 0x1F and
+the interrupt status is set (the start bit reads 0 again right after the write, as on the real part); writing 0x01 to `SYSTEM_INTERRUPT_CLEAR` takes it back. The part
+has register pages (0xFF selects one of them), so `0x00` on page 1 is not the start register. All of that is done by
+the bridge (firmware 0.8: register pages, write-to-clear, start bit cleared at once); the app only keeps the next result ready. INAV drives the
+part with `rangefinder_hardware = VL53L0X`, reports whole centimetres and takes 250 cm and more as out of range. The
+address, bus speed, boot time, typical budget and the five reference registers are from the datasheet (DS11555 rev 6).
+It documents no other register, so the rest follows the INAV driver (a port of the Pololu library, derived from ST's
+API); values the drivers only read – stop variable, reference SPAD info and map, the result bytes next to the range –
+are examples. Continuous ranging, soft reset, changing the I2C address and GPIO1 are not simulated, and a reference
+calibration is just a ranging.
+
+**LM75** (addresses 0x48-0x4F): set the temperature (-55 to 125 °C in steps of 0.5 °C); the flight controller reads
+it from the two-byte temperature register, 9 bits, MSB first. The configuration, TOS and THYST registers are kept and
+read back; while the shutdown bit is set the temperature register keeps the last conversion. The part has 16-bit
+registers behind a one-byte pointer, which the bridge does itself (firmware 0.9: wide registers). INAV finds it as a
+temperature sensor on targets built with `USE_TEMPERATURE_LM75`. Written from the INAV driver and general knowledge of
+the part, not checked against the datasheet. The OS output and the 100 ms conversion time are not simulated.
+
 **Bus log** lists every transaction the bridge sees, including addresses nobody answers – useful for finding out
 what the flight controller is looking for.
 
@@ -134,7 +169,8 @@ address width, which registers the master may write and their reset values. No f
 that does more than hold memory gets a `behaviour` function (see `src/shared/bmp280.ts`): the app calls it with the
 device memory whenever the flight controller has changed it, and applies the memory writes it returns. What must
 happen on time is left to the bridge: `measure` (a register write starts a measurement that ends after a set time
-with a result, a mode change and a ready bit) and `readClear` (status bits a read clears), see `src/shared/ist8310.ts`.
+with a result, a mode change and a ready bit) and `readClear` (status bits a read clears), see `src/shared/ist8310.ts`; `writeClear` (status bits a register write
+clears) and `pageRegister` (a register that selects one of several pages of registers), see `src/shared/vl53l0x.ts`; `registerBytes` (several bytes behind every register address), see `src/shared/lm75.ts`.
 
 ### UDP and INAV Configurator on the same computer
 
@@ -206,7 +242,7 @@ in the top bar; the app remembers it across restarts.
 | `src/renderer/src/adsb/` | simulator UI: map (Leaflet), aircraft list, form |
 | `firmware/` | ESP32 firmware of the I2C bridge (PlatformIO), its tests and PC build |
 | `src/shared/i2cBridge.ts` | UART protocol of the bridge: framing, payloads, request / response client, bus trace decoder |
-| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/ist8310.ts`, `src/shared/ms4525.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, IST8310 and MS4525DO models |
+| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/ist8310.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/lm75.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, IST8310, MS4525DO, VL53L0X and LM75 models |
 | `src/main/i2cSim.ts` | I2C simulator: configures the bridge, mirrors device memory, passes on memory writes |
 | `src/renderer/src/i2c/` | I2C simulator UI: device list, virtual display, I/O expander pins, sensor conditions and registers, timing, bus log |
 | `src/renderer/src/components/` | UI (Material Design 3) |

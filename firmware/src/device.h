@@ -12,6 +12,8 @@ enum DeviceKind : uint8_t {
   KIND_SSD1306 = 1,  // OLED controller: command interpreter + display RAM
   KIND_PCF8574 = 2,  // 8-bit quasi-bidirectional I/O expander: no registers, one port
   KIND_SAMPLE = 3,   // sensor without registers: every read returns the latest sample from its first byte
+  KIND_SH1106 = 4,   // OLED controller with 132 columns of display RAM behind a 128 column panel (firmware 0.11)
+  KIND_SH1107 = 5,   // OLED controller for 128x128 panels (firmware 0.11)
   KIND_COUNT
 };
 
@@ -34,6 +36,25 @@ constexpr uint32_t SSD1306_STATE = 1024;
 constexpr uint32_t SSD1306_UNKNOWN = 1056;
 constexpr uint32_t SSD1306_UNKNOWN_MAX = 32;  // power of two
 constexpr uint32_t SSD1306_MEM = SSD1306_UNKNOWN + 1 + SSD1306_UNKNOWN_MAX;
+
+// SH1106 and SH1107 (firmware 0.11) keep the same three parts, behind a display RAM of their own size: the SH1106 has
+// 8 pages x 132 segments, of which a 128 column panel shows the segments 2..129, the SH1107 16 pages x 128 segments.
+// Both use the state bytes below; S_CHARGE_PUMP holds the argument of their DC-DC control command (0xAD).
+constexpr uint32_t OLED_TAIL = 32 + 1 + SSD1306_UNKNOWN_MAX;  // controller state and unknown commands
+constexpr uint32_t SH1106_COLS = 132;
+constexpr uint32_t SH1106_RAM = 8 * SH1106_COLS;
+constexpr uint32_t SH1106_MEM = SH1106_RAM + OLED_TAIL;
+constexpr uint32_t SH1107_PAGES = 16;
+constexpr uint32_t SH1107_RAM = SH1107_PAGES * 128;
+constexpr uint32_t SH1107_MEM = SH1107_RAM + OLED_TAIL;
+// The low nibble of the status byte, by which drivers (ss_oled, INAV) tell the controllers apart.
+constexpr uint8_t SH1106_STATUS_ID = 0x08;
+constexpr uint8_t SH1107_STATUS_ID = 0x07;
+
+constexpr bool isOled(uint8_t kind) { return kind == KIND_SSD1306 || kind == KIND_SH1106 || kind == KIND_SH1107; }
+/** Size of the memory image of a display controller. */
+constexpr uint32_t oledMemSize(uint8_t kind) { return kind == KIND_SH1106 ? SH1106_MEM : kind == KIND_SH1107 ? SH1107_MEM : SSD1306_MEM; }
+
 enum Ssd1306State : uint8_t {
   S_DISPLAY_ON = 0,
   S_CONTRAST,
@@ -90,15 +111,51 @@ struct ReadClearSet {
 };
 
 /**
+ * Writing a register clears bits elsewhere: when a write of the master leaves (mem[reg] & mask) != 0, the bits
+ * targetMask of register target are cleared (a command register that acknowledges an interrupt).
+ */
+struct WriteClear {
+  uint16_t reg, target;
+  uint8_t mask, targetMask;
+};
+constexpr uint32_t MAX_WRITE_CLEAR = 4;
+struct WriteClearSet {
+  uint8_t count = 0;
+  WriteClear rules[MAX_WRITE_CLEAR] = {};
+};
+
+/**
+ * Register pages: the value of register `reg` selects which 256 registers the 8-bit register address means, so
+ * register r of page n is mem[n * 256 + r]. The page register itself is the same on every page (mem[reg]). The
+ * register pointer wraps inside the page. Rules (read-clear, write-clear, measurement) name memory indexes, so
+ * they can sit on any page.
+ */
+struct Paging {
+  bool enabled = false;
+  uint8_t reg = 0;
+};
+
+/**
+ * Registers of more than one byte behind a one-byte register address (firmware 0.9), like the 16-bit registers of
+ * an LM75: with a width above 1 register r is mem[r * width ...]. The bytes of one transfer walk through that
+ * register and start over at its first byte; the register pointer itself stays, and every transaction starts at the
+ * first byte again. Needs the auto-increment flag and excludes register pages.
+ */
+constexpr uint32_t MAX_REG_WIDTH = 16;
+
+/**
  * A measurement the master starts by writing a register. When a write leaves (mem[trigReg] & trigMask) == trigValue,
  * the device works for `delay`; then, in one piece: `copyLen` bytes go from copySrc to copyDst (the result the PC
  * keeps ready), the bits clearMask of clearReg are cleared (mode back to idle) and the bits setMask of setReg are
  * set (data ready), the latter only when condMask is 0 or (mem[condReg] & condMask) is not.
  * If the trigger value is gone by then, nothing happens.
+ * With `clearAtStart` (firmware 0.8) the clearMask bits are cleared by the write that starts the measurement instead:
+ * a start bit that only tells the master the command was taken. Such a measurement cannot be called off.
  */
 constexpr uint32_t MAX_MEASURE_COPY = 16;
 struct Measure {
   bool enabled = false;
+  bool clearAtStart = false;
   uint8_t trigMask = 0, trigValue = 0, clearMask = 0, setMask = 0, condMask = 0, copyLen = 0;
   uint16_t trigReg = 0, clearReg = 0, setReg = 0, condReg = 0, copyDst = 0, copySrc = 0;
   uint64_t delay = 0;  // HAL ticks
@@ -138,6 +195,9 @@ struct Device {
   uint8_t* wmask = nullptr;
   Timing timing = {};
   ReadClearSet readClear;
+  WriteClearSet writeClear;
+  Paging paging;
+  uint8_t regWidth = 1;
   Measure measure;
   Faults faults;
 
@@ -153,11 +213,16 @@ struct Device {
   uint64_t onlineAt = 0;
   uint64_t busyUntil = 0;
   uint32_t ptr = 0;
+  uint32_t sub = 0;        // register map with wide registers: byte of the register the transfer is at
   bool stale = false;      // sample device: the read in progress returns a sample that was fetched before
   uint64_t freshAt = 0;    // sample device: when the next sample is there
   bool measPending = false;  // a measurement is running and ends at measAt
   uint64_t measAt = 0;
-  // SSD1306 parser; a command and its arguments may arrive in separate transactions
+  // Display controllers: where the controller state is in `mem` (= size of the display RAM) and the size of that RAM
+  uint16_t oledState = SSD1306_STATE;
+  uint8_t oledCols = 128;
+  uint8_t oledPages = 8;  // a power of two
+  // Display controller parser; a command and its arguments may arrive in separate transactions
   uint8_t ctrl = 0;
   uint8_t cmd = 0;
   uint8_t argsLeft = 0;
@@ -192,6 +257,23 @@ inline void ssd1306Reset(uint8_t* mem) {
   st[S_CHARGE_PUMP] = 0x10;
 }
 
+/** Power-on reset values of an SH1106 or SH1107 from the datasheets. */
+inline void sh110xReset(uint8_t* mem, uint8_t kind) {
+  const bool sh1107 = kind == KIND_SH1107;
+  for (uint32_t i = 0; i < oledMemSize(kind); i++) mem[i] = 0;
+  uint8_t* st = mem + (sh1107 ? SH1107_RAM : SH1106_RAM);
+  st[S_CONTRAST] = 0x80;
+  st[S_ADDR_MODE] = 2;  // page addressing
+  st[S_COL_END] = sh1107 ? 127 : SH1106_COLS - 1;
+  st[S_PAGE_END] = sh1107 ? SH1107_PAGES - 1 : 7;
+  st[S_MULTIPLEX] = sh1107 ? 127 : 63;
+  st[S_CLOCK_DIV] = 0x50;
+  st[S_PRECHARGE] = 0x22;
+  st[S_COM_PINS] = 0x12;
+  st[S_VCOMH] = 0x35;
+  st[S_CHARGE_PUMP] = sh1107 ? 0x81 : 0x8B;
+}
+
 enum : uint8_t { SSD_CTRL_EXPECT = 0, SSD_CTRL_CMD = 1, SSD_CTRL_DATA = 2, SSD_CTRL_SINGLE = 4 };
 
 ENGINE_INLINE void ssdCount(uint8_t* p) {
@@ -205,6 +287,14 @@ ENGINE_INLINE uint8_t ssd1306ArgCount(uint8_t c) {
   if (c == 0x29 || c == 0x2A) return 5;
   if (c == 0x26 || c == 0x27) return 6;
   return 0;
+}
+
+/** A command byte the controller does not know: counted and kept in the ring behind the state. */
+ENGINE_INLINE void oledUnknown(uint8_t* st, uint8_t c) {
+  uint8_t* log = st + (SSD1306_UNKNOWN - SSD1306_STATE);
+  log[1 + log[0]] = c;
+  log[0] = (log[0] + 1) & (SSD1306_UNKNOWN_MAX - 1);
+  if (st[S_UNKNOWN_CMDS] != 0xFF) st[S_UNKNOWN_CMDS]++;
 }
 
 ENGINE_INLINE void ssd1306Exec(uint8_t* st, uint8_t c, const uint8_t* a) {
@@ -238,16 +328,64 @@ ENGINE_INLINE void ssd1306Exec(uint8_t* st, uint8_t c, const uint8_t* a) {
   else if (c == 0xDB) st[S_VCOMH] = a[0];
   else if (c == 0xE3 || c == 0x23 || c == 0xD6 || c == 0xA3 || c == 0x26 || c == 0x27 || c == 0x29 || c == 0x2A) {
     // NOP, fade / zoom and scroll setup: accepted, not modelled
-  } else {
-    uint8_t* log = st + (SSD1306_UNKNOWN - SSD1306_STATE);
-    log[1 + log[0]] = c;
-    log[0] = (log[0] + 1) & (SSD1306_UNKNOWN_MAX - 1);
-    if (st[S_UNKNOWN_CMDS] != 0xFF) st[S_UNKNOWN_CMDS]++;
-  }
+  } else oledUnknown(st, c);
 }
 
+/** SH1106 / SH1107: number of argument bytes that follow a command byte. */
+ENGINE_INLINE uint8_t sh110xArgCount(uint8_t kind, uint8_t c) {
+  if (c == 0x81 || c == 0xA8 || c == 0xAD || c == 0xD3 || c == 0xD5 || c == 0xD9 || c == 0xDB) return 1;
+  return c == (kind == KIND_SH1107 ? 0xDC : 0xDA) ? 1 : 0;
+}
+
+ENGINE_INLINE void sh110xExec(const Device* d, uint8_t* st, uint8_t c, const uint8_t* a) {
+  const bool sh1107 = d->kind == KIND_SH1107;
+  const uint8_t lines = sh1107 ? 127 : 63;
+  if (c <= 0x1F) {
+    // The two halves of the column address come as two commands. Half an address may name a column that does not
+    // exist; it is kept as it is, so that the other half completes it, and only data is kept inside the RAM.
+    st[S_COL] = c <= 0x0F ? (st[S_COL] & 0xF0) | c : (st[S_COL] & 0x0F) | ((c & (sh1107 ? 0x07 : 0x0F)) << 4);
+  } else if (sh1107 && (c == 0x20 || c == 0x21)) st[S_ADDR_MODE] = c == 0x21 ? 1 : 2;  // vertical / page
+  else if (!sh1107 && c >= 0x40 && c <= 0x7F) st[S_START_LINE] = c & 63;
+  else if (c == 0x81) st[S_CONTRAST] = a[0];
+  else if (c == 0xA0 || c == 0xA1) st[S_SEG_REMAP] = c & 1;
+  else if (c == 0xA4 || c == 0xA5) st[S_ENTIRE_ON] = c & 1;
+  else if (c == 0xA6 || c == 0xA7) st[S_INVERT] = c & 1;
+  else if (c == 0xA8) st[S_MULTIPLEX] = a[0] & lines;
+  else if (c == 0xAD) st[S_CHARGE_PUMP] = a[0];
+  else if (c == 0xAE || c == 0xAF) st[S_DISPLAY_ON] = c & 1;
+  else if (c >= 0xB0 && c <= (sh1107 ? 0xBF : 0xB7)) st[S_PAGE] = c & (d->oledPages - 1);
+  else if (c >= 0xC0 && c <= 0xCF) st[S_COM_SCAN_DEC] = (c >> 3) & 1;
+  else if (c == 0xD3) st[S_OFFSET] = a[0] & lines;
+  else if (c == 0xD5) st[S_CLOCK_DIV] = a[0];
+  else if (c == 0xD9) st[S_PRECHARGE] = a[0];
+  else if (c == 0xDA) st[S_COM_PINS] = a[0];  // SH1106 only, see sh110xArgCount
+  else if (c == 0xDB) st[S_VCOMH] = a[0];
+  else if (c == 0xDC) st[S_START_LINE] = a[0] & 127;  // SH1107 only
+  else if (c == 0xE3 || c == 0xE0 || c == 0xEE || (!sh1107 && c >= 0x30 && c <= 0x33)) {
+    // NOP, read-modify-write and its end, pump voltage: accepted, not modelled
+  } else oledUnknown(st, c);
+}
+
+/**
+ * SH1106 / SH1107: one byte of display data. The column pointer stops at the last column instead of starting over,
+ * and the page never changes by itself, except in the vertical mode of the SH1107, where the page moves on instead.
+ */
+ENGINE_INLINE void sh110xData(Device* d, uint8_t* st, uint8_t b) {
+  const uint32_t cols = d->oledCols;
+  uint8_t col = st[S_COL], page = st[S_PAGE] & (d->oledPages - 1);
+  if (col >= cols) col = cols - 1;
+  // Segment re-map affects where the data is stored, not how stored data is shown.
+  d->mem[page * cols + (st[S_SEG_REMAP] ? cols - 1 - col : col)] = b;
+  if (st[S_ADDR_MODE] == 1) page = (page + 1) & (d->oledPages - 1);
+  else if (col + 1u < cols) col++;
+  st[S_COL] = col;
+  st[S_PAGE] = page;
+}
+
+/** One byte written to a display controller of any kind. */
 ENGINE_INLINE void ssd1306Write(Device* d, uint8_t b) {
-  uint8_t* st = d->mem + SSD1306_STATE;
+  uint8_t* st = d->mem + d->oledState;
+  const bool sh = d->kind != KIND_SSD1306;
   if (d->ctrl == SSD_CTRL_EXPECT) {
     // Control byte: Co (bit 7) = only one byte follows, D/C# (bit 6) = display data.
     d->ctrl = ((b & 0x40) ? SSD_CTRL_DATA : SSD_CTRL_CMD) | ((b & 0x80) ? SSD_CTRL_SINGLE : 0);
@@ -256,6 +394,11 @@ ENGINE_INLINE void ssd1306Write(Device* d, uint8_t b) {
   const bool data = d->ctrl & SSD_CTRL_DATA;
   if (d->ctrl & SSD_CTRL_SINGLE) d->ctrl = SSD_CTRL_EXPECT;
 
+  if (data && sh) {
+    sh110xData(d, st, b);
+    ssdCount(st + S_DATA_COUNT);
+    return;
+  }
   if (data) {
     uint8_t col = st[S_COL] & 127, page = st[S_PAGE] & 7;
     // Segment re-map affects where the data is stored, not how stored data is shown.
@@ -282,24 +425,30 @@ ENGINE_INLINE void ssd1306Write(Device* d, uint8_t b) {
 
   if (d->argsLeft) {
     d->args[d->argIdx++] = b;
-    if (--d->argsLeft == 0) ssd1306Exec(st, d->cmd, d->args);
+    if (--d->argsLeft != 0) return;
+    if (sh) sh110xExec(d, st, d->cmd, d->args);
+    else ssd1306Exec(st, d->cmd, d->args);
     return;
   }
   ssdCount(st + S_CMD_COUNT);
   st[S_LAST_CMD] = b;
-  const uint8_t n = ssd1306ArgCount(b);
+  const uint8_t n = sh ? sh110xArgCount(d->kind, b) : ssd1306ArgCount(b);
   if (n) {
     d->cmd = b;
     d->argsLeft = n;
     d->argIdx = 0;
-  } else ssd1306Exec(st, b, d->args);
+  } else if (sh) sh110xExec(d, st, b, d->args);
+  else ssd1306Exec(st, b, d->args);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Model dispatch used by the engine
 // ---------------------------------------------------------------------------------------------------------------
 
-ENGINE_INLINE void modelWriteBegin(Device* d) { d->ctrl = SSD_CTRL_EXPECT; }
+ENGINE_INLINE void modelWriteBegin(Device* d) {
+  d->ctrl = SSD_CTRL_EXPECT;
+  d->sub = 0;
+}
 
 /** True when byte `idx` of a write transaction is going to change `mem` (so the sequence lock must be taken). */
 ENGINE_INLINE bool modelWriteTouchesMem(const Device* d, uint32_t idx) {
@@ -309,9 +458,27 @@ ENGINE_INLINE bool modelWriteTouchesMem(const Device* d, uint32_t idx) {
   return idx >= d->regAddrBytes;
 }
 
+/** Register map: the memory index the register pointer stands for. */
+ENGINE_INLINE uint32_t regmapIndex(const Device* d) {
+  uint32_t p = d->ptr;
+  if (d->regWidth > 1) p = p * d->regWidth + d->sub;
+  else if (d->paging.enabled) {
+    p &= 0xFF;
+    if (p != d->paging.reg) p |= (uint32_t)d->mem[d->paging.reg] << 8;
+  }
+  if (p >= d->memSize) p %= d->memSize;
+  return p;
+}
+
+/** Register map: the pointer moves on from memory index `p`. */
+ENGINE_INLINE void regmapAdvance(Device* d, uint32_t p) {
+  if (d->regWidth > 1) d->sub = d->sub + 1 >= d->regWidth ? 0 : d->sub + 1;
+  else d->ptr = d->paging.enabled ? (d->ptr + 1) & 0xFF : p + 1;
+}
+
 /** Takes one byte of a write. True when it started a measurement (see Measure). */
 ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
-  if (d->kind == KIND_SSD1306) {
+  if (isOled(d->kind)) {
     ssd1306Write(d, b);
     return false;
   }
@@ -326,29 +493,36 @@ ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
     d->ptr = (pairs || idx == 0) ? b : (d->ptr << 8) | b;
     return false;
   }
-  uint32_t p = d->ptr;
-  if (p >= d->memSize) p %= d->memSize;
+  const uint32_t p = regmapIndex(d);
   const uint8_t m = d->wmask[p];
   d->mem[p] = (d->mem[p] & ~m) | (b & m);
-  if (!pairs && (d->flags & DEV_FLAG_AUTO_INCREMENT)) d->ptr = p + 1;
+  if (!pairs && (d->flags & DEV_FLAG_AUTO_INCREMENT)) regmapAdvance(d, p);
+  for (uint32_t i = 0; i < d->writeClear.count; i++) {
+    const WriteClear& w = d->writeClear.rules[i];
+    if (p == w.reg && (d->mem[p] & w.mask)) d->mem[w.target] &= (uint8_t)~w.targetMask;
+  }
   const Measure& ms = d->measure;
-  return ms.enabled && p == ms.trigReg && (d->mem[p] & ms.trigMask) == ms.trigValue;
+  if (!ms.enabled || p != ms.trigReg || (d->mem[p] & ms.trigMask) != ms.trigValue) return false;
+  if (ms.clearAtStart) d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
+  return true;
 }
 
 /** The end of a measurement. The caller holds the sequence lock. */
 ENGINE_INLINE void measureFinish(Device* d) {
   const Measure& ms = d->measure;
-  if (!ms.enabled || (d->mem[ms.trigReg] & ms.trigMask) != ms.trigValue) return;  // switched off or called off meanwhile
+  if (!ms.enabled) return;  // switched off meanwhile
+  if (!ms.clearAtStart) {
+    if ((d->mem[ms.trigReg] & ms.trigMask) != ms.trigValue) return;  // called off meanwhile
+    d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
+  }
   for (uint32_t i = 0; i < ms.copyLen; i++) d->mem[ms.copyDst + i] = d->mem[ms.copySrc + i];
-  d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
   if (!ms.condMask || (d->mem[ms.condReg] & ms.condMask)) d->mem[ms.setReg] |= ms.setMask;
 }
 
 /** True when the next byte the master reads is going to change `mem` (so the sequence lock must be taken). */
 ENGINE_INLINE bool modelReadTouchesMem(const Device* d) {
   if (d->kind != KIND_REGMAP || !d->readClear.count) return false;
-  uint32_t p = d->ptr;
-  if (p >= d->memSize) p %= d->memSize;
+  const uint32_t p = regmapIndex(d);
   for (uint32_t i = 0; i < d->readClear.count; i++) {
     const ReadClear& r = d->readClear.rules[i];
     if (p >= r.first && p <= r.last && (d->mem[r.target] & r.mask)) return true;
@@ -358,6 +532,7 @@ ENGINE_INLINE bool modelReadTouchesMem(const Device* d) {
 
 /** The start of a read transaction. */
 ENGINE_INLINE void modelReadBegin(Device* d, uint64_t now) {
+  d->sub = 0;
   if (d->kind != KIND_SAMPLE) return;
   d->ptr = 0;
   d->stale = (d->mem[SAMPLE_PERIOD] | d->mem[SAMPLE_PERIOD + 1]) && now < d->freshAt;
@@ -372,16 +547,19 @@ ENGINE_INLINE void modelReadEnd(Device* d, uint64_t now, uint32_t bytes) {
 }
 
 ENGINE_INLINE uint8_t modelRead(Device* d) {
-  if (d->kind == KIND_SSD1306) return d->mem[SSD1306_STATE + S_DISPLAY_ON] ? 0x00 : 0x40;  // status: bit 6 = display off
+  if (isOled(d->kind)) {
+    // Status: bit 6 = display off; the SH1106 and SH1107 identify themselves in the low nibble.
+    const uint8_t id = d->kind == KIND_SH1106 ? SH1106_STATUS_ID : d->kind == KIND_SH1107 ? SH1107_STATUS_ID : 0;
+    return (d->mem[d->oledState + S_DISPLAY_ON] ? 0x00 : 0x40) | id;
+  }
   if (d->kind == KIND_PCF8574) return d->mem[PCF8574_LATCH] & d->mem[PCF8574_INPUTS];  // the pins, sampled for every byte
   if (d->kind == KIND_SAMPLE) {
     const uint32_t i = d->ptr++;
     if (SAMPLE_DATA + i >= d->memSize) return 0xFF;
     return d->mem[SAMPLE_DATA + i] | (i == 0 && d->stale ? d->mem[SAMPLE_STALE_MASK] : 0);
   }
-  uint32_t p = d->ptr;
-  if (p >= d->memSize) p %= d->memSize;
-  if (d->flags & DEV_FLAG_AUTO_INCREMENT) d->ptr = p + 1;
+  const uint32_t p = regmapIndex(d);
+  if (d->flags & DEV_FLAG_AUTO_INCREMENT) regmapAdvance(d, p);
   // The master gets the value from before the read: a status register that clears itself still shows its bits once.
   const uint8_t v = d->mem[p];
   for (uint32_t i = 0; i < d->readClear.count; i++) {

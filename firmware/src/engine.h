@@ -32,7 +32,11 @@ struct Op {
 // Trace entry: type << 24 | flags << 16 | data. A START entry is followed by one raw entry with the time
 // in units of 256 HAL ticks.
 enum TraceType : uint8_t { TR_START = 1, TR_WRITE = 2, TR_READ = 3, TR_STOP = 4, TR_TIMEOUT = 5 };
+// START: the address was acknowledged. WRITE: the device acknowledged the byte. READ: the master did.
 constexpr uint32_t TR_FLAG_ACK = 1;
+// START: it was not the bridge that acknowledged, but another device on the bus; the bytes that follow were
+// only watched (firmware 0.10).
+constexpr uint32_t TR_FLAG_OTHER = 2;
 constexpr uint32_t TRACE_SIZE = 4096;  // entries, power of two
 
 class Engine {
@@ -63,8 +67,16 @@ class Engine {
   bool traceOn() const { return traceOn_.load(std::memory_order_relaxed); }
   uint32_t traceDropped() const { return traceDropped_; }
 
+  /**
+   * Listen only: the bridge acknowledges nothing and never touches the lines, also for the devices it has.
+   * It only watches (and traces) what the master and the real devices on the bus say to each other.
+   * Takes effect with the next address byte.
+   */
+  void setListenOnly(bool on) { listenOnly_.store(on, std::memory_order_relaxed); }
+  bool listenOnly() const { return listenOnly_.load(std::memory_order_relaxed); }
+
   volatile uint32_t starts = 0;     // START conditions followed by an address byte
-  volatile uint32_t addrNacks = 0;  // addresses nobody answered
+  volatile uint32_t addrNacks = 0;  // addresses nobody answered, neither the bridge nor another device on the bus
   volatile uint32_t timeouts = 0;   // transactions abandoned because the bus stalled
 
  private:
@@ -74,6 +86,7 @@ class Engine {
   void transaction();
   void serviceOp();
   Ev recvByte(uint8_t& out);
+  Ev recvAck(bool& acked);
   Ev sendByte(uint8_t v, uint32_t stretch, uint32_t sdaDelay, bool& acked);
   Ev ack(uint32_t stretch, uint32_t sdaDelay);
   Ev waitStartStop();
@@ -99,6 +112,7 @@ class Engine {
   std::atomic<uint32_t> head_{0};
   std::atomic<uint32_t> tail_{0};
   std::atomic<bool> traceOn_{false};
+  std::atomic<bool> listenOnly_{false};
   volatile uint32_t traceDropped_ = 0;
 };
 

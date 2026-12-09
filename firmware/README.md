@@ -54,25 +54,57 @@ The I2C core is the only one that writes device memory, and it never waits for t
 A transaction is everything from START to STOP. Unknown addresses are not acknowledged. If the bus stalls in the
 middle of a transaction (flight controller reset), the bridge releases both lines after a few hundred milliseconds.
 
+### Listening to real devices
+
+A transaction that is not for a device of the bridge is still followed (firmware 0.10): the bridge leaves both lines
+alone and reads along, so the trace has the bytes and acknowledges the master and a real device on the same bus
+exchanged. Such a START entry carries the flag "acknowledged by another device".
+
+With `LISTEN` on, the bridge does that for every address, those of its own devices included: it acknowledges nothing
+and never drives a line, a passive sniffer. Wire it in parallel to the bus of the flight controller and its real
+sensor (SDA, SCL, GND) and the trace is a reference for the virtual device: what the driver sends and what the real
+part answers. The devices of the bridge stay configured and keep their memory; they are back on the bus when
+`LISTEN` is switched off, so unplug the real part first if it has the address of one of them.
+
+The trace has the bytes, not the timing inside a transaction: clock stretching and the busy time of the real part
+are for a logic analyser. If the real part holds SCL low for longer than the stall timeout, the rest of that
+transaction is lost.
+
 ### Device kinds
 
 | Kind | Behaviour |
 | --- | --- |
 | 0 register map | Like most sensors and EEPROMs: a write starts with 0, 1 or 2 register-address bytes (MSB first), the rest is data; a read returns data from the register pointer; the pointer auto-increments and wraps at the end of the memory. Every byte has a write mask: the master can change only the bits set in it (`0xFF` read/write, `0x00` read-only). With flag bit 1 a write is a list of (register address, value) pairs without auto-increment, as Bosch sensors such as the BMP280 expect (firmware 0.2). |
 | 1 SSD1306 | Interprets control bytes and commands, keeps the 128×64 display RAM. Memory image: 1024 bytes of display RAM (page × 128 + segment), then 32 bytes of controller state (`Ssd1306State` in `src/device.h`), then (firmware 0.6) the command bytes it did not know: one byte with the ring index the next one goes to and a ring of the latest 32. A read returns the status byte. Scrolling is accepted but not simulated. |
+| 4 SH1106 | Like the SSD1306, with the commands of the SH1106: 8 pages × 132 columns of display RAM (a 128 column panel shows columns 2-129), page addressing only, the column pointer stops at the last column, DC-DC control (0xAD) instead of the charge pump command. Memory image: 1056 bytes of display RAM (page × 132 + segment), then the same 32 bytes of state and the unknown commands. The status byte has 8 in its low nibble. Firmware 0.11. |
+| 5 SH1107 | Like the SH1106 with 16 pages × 128 columns for 128×128 panels: page address 0xB0-0xBF, page (0x20) and vertical (0x21) addressing, start line as a two byte command (0xDC), multiplex ratio and offset up to 128. Memory image: 2048 bytes of display RAM (page × 128 + segment), then state and unknown commands. The status byte has 7 in its low nibble. Firmware 0.11. |
 | 2 PCF8574 | 8-bit quasi-bidirectional port without registers. Every written byte sets the output latch, every read byte returns the pins. Memory image: byte 0 output latch (0xFF after power-on), byte 1 levels forced from outside (written by the PC; 0 = pulled low, 0xFF initially). Pins = latch AND outside levels. INT is not simulated. |
 | 3 sample | A sensor without registers (TE MS4525DO, Honeywell HSC / SSC / ABP): every read starts at the first byte of the latest sample; bytes past its end read 0xFF; writes are acknowledged and ignored. Memory image: byte 0 stale mask, bytes 2-3 sample period in µs (u16, 0 = never stale), sample from byte 4. A read that follows another one sooner than the sample period gets the stale mask ORed into its first byte. Firmware 0.4. |
 
-A register map can also do two things a sensor does on its own, at the right moment and without the PC:
+A register map can also do things a sensor does on its own, at the right moment and without the PC:
 
 - **Read to clear** (`DEV_READ_CLEAR`, up to 4 rules): reading any register in `first..last` clears the bits `mask`
   of register `target`. The byte being read is sent as it was before, so a status register that clears itself still
   shows its bits once. Example: reading the data of an IST8310 clears DRDY.
+- **Write to clear** (`DEV_WRITE_CLEAR`, up to 4 rules, firmware 0.7): when a write of the master leaves
+  `(reg & mask) != 0`, the bits `targetMask` of register `target` are cleared. Example: writing 0x01 to
+  SYSTEM_INTERRUPT_CLEAR of a VL53L0X takes its interrupt status back.
+- **Register pages** (`DEV_PAGING`, firmware 0.7): the value of one register selects which 256 registers the 8-bit
+  register address means, so register `r` of page `n` is memory `n × 256 + r` (a page past the end of the memory
+  wraps round). The page register itself is the same register on every page, and the register pointer wraps inside
+  the page. Write masks and the rules of this list go by memory index, so they tell the pages apart. Example: 0xFF of
+  a VL53L0X.
+- **Wide registers** (`DEV_REG_WIDTH`, firmware 0.9): every register address stands for `width` bytes, register
+  `r` is memory `r × width` onwards. The bytes of one transfer walk through that register and start over at its
+  first byte; the pointer itself does not move and every transaction starts at the first byte. Example: the 16-bit
+  registers of an LM75. Needs auto-increment, excludes register pages and write pairs.
 - **Measurement** (`DEV_MEASURE`, one per device): when a write of the master leaves `(trigReg & trigMask) ==
   trigValue`, the device "measures" for `delayUs`. Then, in one piece, `copyLen` bytes go from `copySrc` to `copyDst`
   (the result, which the PC keeps ready in memory the master does not use), the bits `clearMask` of `clearReg` are
   cleared (mode back to idle) and the bits `setMask` of `setReg` are set (data ready; only if `condMask` is 0 or
-  `condReg & condMask` is not). If the trigger value is gone by then, nothing happens. The end is exact for the
+  `condReg & condMask` is not). If the trigger value is gone by then, nothing happens. With flag bit 0 (firmware 0.8)
+  the `clearMask` bits are cleared by the starting write itself instead – a start bit that only confirms the command,
+  as on a VL53L0X – and the measurement cannot be called off. The end is exact for the
   master: a transaction addressed to the device after the delay always sees the result. For the PC it shows within
   about 50 µs while the bus is idle.
 
@@ -104,7 +136,7 @@ that probability, not every n-th time. `0` out of anything switches it off, `of`
 ### Limits, and what has not been measured
 
 The logic is tested on the PC (`hosttest`) at 100, 400 and 800 kHz with a simulated master, including clock
-stretching, busy times, faults, measurements and read-to-clear, recovery from an abandoned transaction and the atomicity of
+stretching, busy times, faults, measurements, read-to-clear, write-to-clear, register pages and wide registers, listening to another device on the bus, recovery from an abandoned transaction and the atomicity of
 both directions. The firmware
 builds for the ESP32 and the whole engine is linked into RAM. **It has not been run on real hardware yet**: the
 reaction time of the polling loop (expected around 0.1-0.2 µs per sample at 240 MHz) and with it the highest bus
@@ -126,16 +158,20 @@ Little-endian. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `cmd` .. end o
 | Cmd | Name | Request payload | Response data |
 | --- | --- | --- | --- |
 | 0x01 | HELLO | – | protocol u8, fw major u8, fw minor u8, chip u8 (0 PC, 1 ESP32), cpu MHz u16, SDA pin u8, SCL pin u8, max payload u16, max device memory u16, max devices u8, device kinds u8, baud u32, ticks per µs u32, max atomic write u16 |
-| 0x02 | RESET | – | – (removes all devices, trace off) |
-| 0x04 | GET_STATS | – | starts u32, unanswered addresses u32, stalled transactions u32, dropped trace entries u32, uptime ms u32, trace on u8, device count u8, then per device: addr u8, online u8, seq u32, transactions u32, bytes written u32, bytes read u32, busy NACKs u32, fault NACKs u32 (26 bytes per device; 22 without the last counter before firmware 0.5) |
+| 0x02 | RESET | – | – (removes all devices, trace off, listening off) |
+| 0x04 | GET_STATS | – | starts u32, unanswered addresses u32 (nobody on the bus acknowledged), stalled transactions u32, dropped trace entries u32, uptime ms u32, flags u8 (bit 0 trace on, bit 1 listen only), device count u8, then per device: addr u8, online u8, seq u32, transactions u32, bytes written u32, bytes read u32, busy NACKs u32, fault NACKs u32 (26 bytes per device; 22 without the last counter before firmware 0.5) |
 | 0x05 | TRACE | on u8 | – |
-| 0x10 | DEV_ADD | addr u8, kind u8, register address bytes u8, flags u8 (bit 0 auto-increment, bit 1 writes are register/value pairs), memory size u16, timing | memory size u16. The device starts offline, zeroed (SSD1306: datasheet reset state), fully writable. |
+| 0x06 | LISTEN | on u8 | – (on: nothing is acknowledged, no line is driven; answered once the bus is idle, so it holds from the next transaction on; firmware 0.10) |
+| 0x10 | DEV_ADD | addr u8, kind u8, register address bytes u8, flags u8 (bit 0 auto-increment, bit 1 writes are register/value pairs), memory size u16, timing | memory size u16. The device starts offline, zeroed (SSD1306, SH1106, SH1107: datasheet reset state; their memory size is fixed), fully writable. |
 | 0x11 | DEV_REMOVE | addr u8 | – |
 | 0x12 | DEV_SET_TIMING | addr u8, timing | – |
 | 0x13 | DEV_ONLINE | addr u8, online u8 | – (online restarts the power-on delay) |
 | 0x14 | DEV_READ_CLEAR | addr u8, then per rule: first u16, last u16, target u16, mask u8 (0-4 rules, replaces all) | – (register maps only, firmware 0.3) |
-| 0x15 | DEV_MEASURE | addr u8 alone switches it off; else trigReg u16, trigMask u8, trigValue u8, delayUs u32, clearReg u16, clearMask u8, setReg u16, setMask u8, condReg u16, condMask u8, copyDst u16, copySrc u16, copyLen u8 (≤ 16) | – (register maps only, firmware 0.3) |
+| 0x15 | DEV_MEASURE | addr u8 alone switches it off; else trigReg u16, trigMask u8, trigValue u8, delayUs u32, clearReg u16, clearMask u8, setReg u16, setMask u8, condReg u16, condMask u8, copyDst u16, copySrc u16, copyLen u8 (≤ 16), optionally flags u8 (bit 0: clear at the start; firmware 0.8) | – (register maps only, firmware 0.3) |
 | 0x16 | DEV_FAULT | addr u8, fault u8 (0 no answer), count u16, of u16 (count ≤ of; count 0 = off) | – (firmware 0.5) |
+| 0x17 | DEV_WRITE_CLEAR | addr u8, then per rule: reg u16, mask u8, target u16, target mask u8 (0-4 rules, replaces all) | – (register maps only, firmware 0.7) |
+| 0x18 | DEV_PAGING | addr u8 alone switches it off; else page register u8 | – (register maps with a 1-byte register address and at least 256 bytes, firmware 0.7) |
+| 0x19 | DEV_REG_WIDTH | addr u8, bytes per register address u8 (1-16; 1 = plain) | – (register maps with a 1-byte register address and auto-increment, firmware 0.9) |
 | 0x20 | MEM_WRITE | addr u8, space u8 (0 memory, 1 write mask), offset u16, data (≤ 64 bytes) | seq u32 |
 | 0x21 | MEM_READ | addr u8, space u8, offset u16, length u16, if-not-seq u32 (0xFFFFFFFF = always) | seq u32, data. Status NOT_MODIFIED (and only seq) when the memory still has generation if-not-seq. |
 | 0x70 | EVT_TRACE (event) | | dropped u32, then entries u32 |
@@ -145,18 +181,19 @@ Timing = `addrStretchUs, writeStretchUs, readStretchUs, busyAfterWriteUs, powerO
 Status: 0 OK, 1 unknown command, 2 bad argument, 3 no such device, 4 address taken, 5 no memory / slots,
 6 bus did not go idle, 7 not modified, 8 out of range.
 
-Trace entry: `type << 24 | flags << 16 | data`; type 1 START (data = address byte with R/W, flag bit 0 = acknowledged;
-followed by one raw entry with the time in units of 256 ticks), 2 written byte, 3 read byte (flag bit 0 = acknowledged
+Trace entry: `type << 24 | flags << 16 | data`; type 1 START (data = address byte with R/W, flag bit 0 = acknowledged,
+flag bit 1 = by another device on the bus, not by the bridge; followed by one raw entry with the time in units of
+256 ticks), 2 written byte (flag bit 0 = acknowledged by the device), 3 read byte (flag bit 0 = acknowledged
 by the master), 4 STOP, 5 transaction abandoned.
 
 Typical session: `HELLO`, `RESET`, per device `DEV_ADD` → `MEM_WRITE` of the write mask and of the reset values →
-(`DEV_READ_CLEAR`, `DEV_MEASURE`, `DEV_FAULT`) → `DEV_ONLINE`, then `GET_STATS` periodically and `MEM_READ` of the devices whose `seq` changed.
+(`DEV_PAGING`, `DEV_REG_WIDTH`, `DEV_READ_CLEAR`, `DEV_WRITE_CLEAR`, `DEV_MEASURE`, `DEV_FAULT`) → `DEV_ONLINE`, then `GET_STATS` periodically and `MEM_READ` of the devices whose `seq` changed.
 
 ## Without hardware
 
 `pio run -e sim` builds the same engine and protocol code for the PC, with a simulated bus and a pretend flight
-controller that looks for an SSD1306 and keeps drawing on it, runs a light across a PCF8574 at 0x20 and takes
-measurements from a BMP280 at 0x76, an IST8310 at 0x0E and an MS4525DO at 0x28. It speaks the UART protocol on stdin / stdout:
+controller that looks for an OLED display (writing two columns further right when the status byte says SH1106) and keeps drawing on it, runs a light across a PCF8574 at 0x20 and takes
+measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28, a VL53L0X at 0x29 and an LM75 at 0x48. One device on that bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from, something to listen to. It speaks the UART protocol on stdin / stdout:
 
 ```
 node firmware/host/tcp-bridge.mjs      # serves it on tcp://127.0.0.1:5770

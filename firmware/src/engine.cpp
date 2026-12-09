@@ -103,6 +103,28 @@ ENGINE_INLINE Engine::Ev Engine::recvByte(uint8_t& out) {
   return EV_BYTE;
 }
 
+/**
+ * Watches the ninth clock of a byte somebody else acknowledges (or does not). Entered with SCL low after the 8th
+ * clock; returns EV_BYTE right after the falling edge of the 9th. Never drives a line.
+ */
+ENGINE_INLINE Engine::Ev Engine::recvAck(bool& acked) {
+  uint32_t budget = hal::TIMEOUT_ITERS;
+  uint32_t p;
+  do {
+    p = hal::read();
+    if (!--budget) return EV_TIMEOUT;
+  } while (!(p & SCL));
+  const uint32_t bit = p & SDA;
+  for (;;) {
+    p = hal::read();
+    if (!(p & SCL)) break;
+    if ((p & SDA) != bit) return bit ? EV_START : EV_STOP;
+    if (!--budget) return EV_TIMEOUT;
+  }
+  acked = !bit;
+  return EV_BYTE;
+}
+
 /** Acknowledges a byte. Entered with SCL low after the 8th clock; returns after the falling edge of the 9th. */
 ENGINE_INLINE Engine::Ev Engine::ack(uint32_t stretch, uint32_t sdaDelay) {
   if (stretch) hal::sclLow();
@@ -250,7 +272,8 @@ ENGINE_FN void Engine::transaction() {
     finish();  // a repeated START may address another device
 
     const uint64_t now = time64();
-    Device* d = table_[ab >> 1];
+    const bool listen = listenOnly_.load(std::memory_order_relaxed);
+    Device* d = listen ? nullptr : table_[ab >> 1];
     // A measurement that ended while the bus was busy: the master must see its result from here on.
     if (d && d->measPending && now >= d->measAt) measureEnd(d);
     if (d && (!d->online || now < d->onlineAt)) d = nullptr;
@@ -273,17 +296,28 @@ ENGINE_FN void Engine::transaction() {
         d = nullptr;
       }
     }
-    trace((uint32_t)TR_START << 24 | (d ? TR_FLAG_ACK << 16 : 0) | ab);
-    trace((uint32_t)(now >> 8));
-
     if (!d) {
-      // Not ours: leave SDA alone (NACK) and wait for the end of the transaction.
-      if (!table_[ab >> 1]) addrNacks = addrNacks + 1;
-      e = waitStartStop();
+      // Not ours: leave both lines alone and watch what the master and the rest of the bus say to each other.
+      bool acked = false;
+      e = recvAck(acked);
+      trace((uint32_t)TR_START << 24 | (acked ? (TR_FLAG_ACK | TR_FLAG_OTHER) << 16 : 0) | ab);
+      trace((uint32_t)(now >> 8));
+      if (!acked && (listen || !table_[ab >> 1])) addrNacks = addrNacks + 1;
+      const uint32_t type = (uint32_t)((ab & 1) ? TR_READ : TR_WRITE) << 24;
+      while (e == EV_BYTE) {
+        uint8_t b = 0;
+        e = recvByte(b);
+        if (e != EV_BYTE) break;
+        bool byteAcked = false;
+        e = recvAck(byteAcked);
+        trace(type | (byteAcked ? TR_FLAG_ACK << 16 : 0) | b);
+      }
       if (e == EV_START) continue;
       break;
     }
 
+    trace((uint32_t)TR_START << 24 | TR_FLAG_ACK << 16 | ab);
+    trace((uint32_t)(now >> 8));
     dev = d;
     d->transactions = d->transactions + 1;
     e = ack(d->timing.addrStretch, d->timing.sdaDelay);

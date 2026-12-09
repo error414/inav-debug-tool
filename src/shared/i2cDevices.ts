@@ -1,7 +1,9 @@
-import { I2cKind, MAX_FAULT_OF, NO_DELAYS, type MeasureRule, type ReadClearRule, type BridgeDeviceStats, type BridgeInfo, type BridgeStats, type I2cTiming, type I2cTraceRecord } from './i2cBridge'
+import { I2cKind, MAX_FAULT_OF, NO_DELAYS, type MeasureRule, type ReadClearRule, type WriteClearRule, type BridgeDeviceStats, type BridgeInfo, type BridgeStats, type I2cTiming, type I2cTraceRecord } from './i2cBridge'
 import { BMP280_MEM_SIZE, BMP280_REGISTERS, bmp280Behaviour, describeBmp280, BMP280_MEASURE, bmp280MeasureUs } from './bmp280'
 import { describeIst8310, IST8310_MEASURE, IST8310_MEM_SIZE, IST8310_READ_CLEAR, IST8310_REGISTERS, ist8310Behaviour } from './ist8310'
 import { describeMs4525, MS4525_MEM_SIZE, ms4525Behaviour } from './ms4525'
+import { describeVl53l0x, VL53L0X_MAX_RANGE_MM, VL53L0X_MEASURE, VL53L0X_MEM_SIZE, VL53L0X_PAGE_REGISTER, VL53L0X_REGISTERS, VL53L0X_WRITE_CLEAR, vl53l0xBehaviour, vl53l0xBudgetUs } from './vl53l0x'
+import { describeLm75, LM75_MEM_SIZE, LM75_REGISTER_BYTES, LM75_REGISTERS, lm75Behaviour } from './lm75'
 import type { FcLinkConfig } from './types'
 
 /** `rw`, `ro`, or a mask of the bits the I2C master may change. */
@@ -9,6 +11,7 @@ export type RegisterAccess = 'rw' | 'ro' | number
 
 export interface I2cRegisterDef {
   name: string
+  /** Index in the device memory; with register pages: page * 256 + register address; with wide registers: register address * width. */
   offset: number
   /** Bytes; a multi-byte register is always read and written by the app as a whole. */
   size: number
@@ -55,8 +58,14 @@ export interface I2cDeviceType {
   defaultAccess: RegisterAccess
   registers: I2cRegisterDef[]
   timing: I2cTiming
+  /** The register that selects a page of 256 registers; the memory then holds page after page (bridge firmware 0.7). */
+  pageRegister?: number
+  /** Bytes of memory behind every register address when that is more than one (bridge firmware 0.9). */
+  registerBytes?: number
   /** Status bits a read clears; done by the bridge, at the moment of the read. */
   readClear?: ReadClearRule[]
+  /** Status bits a register write clears; done by the bridge, at the moment of the write (bridge firmware 0.7). */
+  writeClear?: WriteClearRule[]
   /** A measurement the master starts with a register write; timed and finished by the bridge. */
   measure?: MeasureRule
   /** Measurement time for the current register settings, when it is not always `measure.delayUs`. */
@@ -70,6 +79,8 @@ export interface I2cDeviceType {
   behaviour?: (params: Record<string, number>, memory: Uint8Array) => I2cMemoryWrite[]
   /** Summary of the device state for the UI. */
   describe?: (memory: Uint8Array) => [string, string][]
+  /** A display controller: the layout of its display RAM and of the panel it drives. */
+  oled?: OledGeometry
 }
 
 /** How often a fault happens: at random, `count` times out of `of`. */
@@ -154,6 +165,31 @@ export const SSD1306_UNKNOWN_OFFSET = 1056
 export const SSD1306_UNKNOWN_MAX = 32
 export const SSD1306_MEM_SIZE = SSD1306_UNKNOWN_OFFSET + 1 + SSD1306_UNKNOWN_MAX
 
+/**
+ * A display controller and the panel on it. The memory image the bridge keeps is the display RAM (page x RAM columns
+ * + segment), then OLED_STATE_SIZE bytes of controller state, then the command bytes the controller did not know.
+ */
+export interface OledGeometry {
+  controller: 'SSD1306' | 'SH1106' | 'SH1107'
+  /** Segments per page of display RAM. */
+  ramColumns: number
+  /** Pages of 8 lines; a power of two. */
+  pages: number
+  /** Pixels of the panel. */
+  width: number
+  height: number
+  /** The RAM column behind the first column of the panel. */
+  columnOffset: number
+}
+export const OLED_STATE_SIZE = 32
+export const oledRamSize = (g: OledGeometry): number => g.ramColumns * g.pages
+export const oledMemSize = (g: OledGeometry): number => oledRamSize(g) + OLED_STATE_SIZE + 1 + SSD1306_UNKNOWN_MAX
+
+export const SSD1306_GEOMETRY: OledGeometry = { controller: 'SSD1306', ramColumns: 128, pages: 8, width: 128, height: 64, columnOffset: 0 }
+/** 132 columns of RAM; the 128 columns of the panel are connected to the middle ones. */
+export const SH1106_GEOMETRY: OledGeometry = { controller: 'SH1106', ramColumns: 132, pages: 8, width: 128, height: 64, columnOffset: 2 }
+export const SH1107_GEOMETRY: OledGeometry = { controller: 'SH1107', ramColumns: 128, pages: 16, width: 128, height: 128, columnOffset: 0 }
+
 /** PCF8574 memory image kept by the bridge. */
 export const PCF8574_LATCH = 0
 export const PCF8574_INPUTS = 1
@@ -188,7 +224,40 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     registers: [],
     // The SSD1306 never stretches the clock and is ready for the next transaction right away. After power-on the
     // datasheet asks for a reset pulse and stable VDD first, which takes a few milliseconds on real modules.
-    timing: { ...NO_DELAYS }
+    timing: { ...NO_DELAYS },
+    oled: SSD1306_GEOMETRY
+  },
+  {
+    id: 'sh1106',
+    name: 'SH1106 OLED 128×64',
+    description:
+      'Monochrome OLED display controller of the common 1.3" modules. Its display RAM is 132 columns wide and the panel shows columns 2 to 129, so a driver has to write two columns further right than on an SSD1306; INAV does so when the low nibble of the status byte is 8, which this device returns. Page addressing only: no addressing modes, windows or charge pump command of the SSD1306. Bridge firmware 0.11.',
+    icon: 'tv_displays',
+    kind: I2cKind.SH1106,
+    addresses: [0x3c, 0x3d],
+    memSize: oledMemSize(SH1106_GEOMETRY),
+    regAddrBytes: 0,
+    autoIncrement: false,
+    defaultAccess: 'rw',
+    registers: [],
+    timing: { ...NO_DELAYS },
+    oled: SH1106_GEOMETRY
+  },
+  {
+    id: 'sh1107',
+    name: 'SH1107 OLED 128×128',
+    description:
+      'Monochrome OLED display controller for 128×128 panels. INAV recognises it by the status byte (low nibble 7) but drives it like a 128×64 display: it sets a multiplex ratio of 64 and writes pages 0 to 7 only, so half of the panel stays dark. Where that half sits on a real module depends on how its panel is wired. Bridge firmware 0.11.',
+    icon: 'tv_displays',
+    kind: I2cKind.SH1107,
+    addresses: [0x3c, 0x3d],
+    memSize: oledMemSize(SH1107_GEOMETRY),
+    regAddrBytes: 0,
+    autoIncrement: false,
+    defaultAccess: 'rw',
+    registers: [],
+    timing: { ...NO_DELAYS },
+    oled: SH1107_GEOMETRY
   },
   {
     id: 'pcf8574',
@@ -278,6 +347,50 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     ],
     behaviour: ms4525Behaviour,
     describe: describeMs4525
+  },
+  {
+    id: 'vl53l0x',
+    name: 'VL53L0X laser rangefinder',
+    description:
+      'ST time-of-flight ranging sensor. Set the distance of the target; every single ranging the flight controller starts returns it in millimetres after the timing budget it has configured (about 33 ms). With nothing in sight the real part reports about 8190 mm. The register pages (0xFF), the start bit, the interrupt status and its clear command are handled by the bridge (firmware 0.8). Continuous ranging is not simulated.',
+    icon: 'straighten',
+    kind: I2cKind.REGMAP,
+    // The address can be changed over I2C (register 0x8A) on the real part; the simulated one stays where it is put.
+    addresses: [0x29],
+    memSize: VL53L0X_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    // ST documents next to nothing of the register map: whatever a driver writes is kept and read back.
+    defaultAccess: 'rw',
+    registers: VL53L0X_REGISTERS,
+    // Datasheet: tBOOT 1.2 ms maximum. No clock stretching.
+    timing: { ...NO_DELAYS, powerOnUs: 1200 },
+    pageRegister: VL53L0X_PAGE_REGISTER,
+    writeClear: VL53L0X_WRITE_CLEAR,
+    measure: VL53L0X_MEASURE,
+    measureDelayUs: vl53l0xBudgetUs,
+    params: [{ key: 'distanceMm', label: 'Distance', unit: 'mm', min: 0, max: VL53L0X_MAX_RANGE_MM, step: 1, initial: 1000 }],
+    behaviour: vl53l0xBehaviour,
+    describe: describeVl53l0x
+  },
+  {
+    id: 'lm75',
+    name: 'LM75 temperature sensor',
+    description:
+      'Digital temperature sensor with 0.5 °C resolution (LM75, LM75A and compatibles). Set the temperature; the flight controller reads it from the two-byte temperature register. Configuration, TOS and THYST are kept and read back; in shutdown the temperature stays at the last conversion. A2-A0 select the address. The OS output is not simulated. Bridge firmware 0.9.',
+    icon: 'device_thermostat',
+    kind: I2cKind.REGMAP,
+    addresses: [0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f],
+    memSize: LM75_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    registerBytes: LM75_REGISTER_BYTES,
+    defaultAccess: 'ro',
+    registers: LM75_REGISTERS,
+    timing: { ...NO_DELAYS },
+    params: [{ key: 'temperatureC', label: 'Temperature', unit: '°C', min: -55, max: 125, step: 0.5, initial: 25 }],
+    behaviour: lm75Behaviour,
+    describe: describeLm75
   }
 ]
 
@@ -378,6 +491,11 @@ export interface I2cSimSettings {
   /** Serial port of the ESP32, or TCP for the PC simulator of the bridge. */
   link: FcLinkConfig
   trace: boolean
+  /**
+   * The bridge only listens: it answers for none of the devices and never touches the bus, so that the real
+   * devices on it can be watched talking to the flight controller. Bridge firmware 0.10 and newer.
+   */
+  listenOnly: boolean
 }
 
 export interface I2cDeviceStatus extends BridgeDeviceStats {

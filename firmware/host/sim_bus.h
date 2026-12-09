@@ -1,10 +1,12 @@
 // Simulated I2C bus with a master on it. The engine thread advances the simulation through the HAL;
 // any other thread queues transactions with SimBus::transfer() and waits for the result.
+// The bus can also carry "real" devices (setPeer): slaves that are not the bridge, for it to listen to.
 #pragma once
 #include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdint.h>
@@ -30,6 +32,14 @@ struct Result {
   uint64_t ackTick = 0;       // when the first address of the last attempt was acknowledged
 };
 
+/** A slave on the bus that is not the bridge: it acknowledges its address and answers on its own. */
+struct Peer {
+  /** What a read returns, from the first byte in every read; past the end it starts over. Empty: 0xFF. */
+  std::vector<uint8_t> readData;
+  /** Bytes of a write it acknowledges; the next one is not acknowledged. */
+  uint32_t writeAcks = 0xFFFFFFFF;
+};
+
 struct Transfer {
   std::vector<Segment> segments;
   /** Master speed. */
@@ -52,6 +62,10 @@ class SimBus {
   Result read(uint8_t addr, std::vector<uint8_t> prefix, uint32_t len, uint32_t hz = 400000);
   /** Addresses the device again and again until it acknowledges (or `timeoutUs` passes), then writes `bytes`. */
   Result writeWhenReady(uint8_t addr, std::vector<uint8_t> bytes, uint32_t timeoutUs, uint32_t hz = 400000);
+
+  /** Puts a device that is not the bridge on the bus. Not while a transfer is running. */
+  void setPeer(uint8_t addr, Peer peer);
+  void removePeer(uint8_t addr);
 
   void stop() { alive_.store(false); }
   uint64_t ticks() const { return tick_.load(); }
@@ -78,7 +92,7 @@ class SimBus {
   void begin(std::shared_ptr<Job> job);
   void startCondition(bool repeated);
   void stopCondition();
-  void clockByte(uint8_t out, bool isRead, bool masterAck, std::function<void(uint8_t, bool)> done);
+  void clockByte(uint8_t out, bool isRead, bool masterAck, std::function<void(uint8_t, bool)> done, bool peer = false);
   void runSegment(size_t index);
   void finish();
   void push(MOp::Kind kind, uint32_t value = 0) { ops_.push_back({kind, value, nullptr}); }
@@ -94,6 +108,9 @@ class SimBus {
   uint32_t clocks_ = 0;
   uint32_t shift_ = 0;
   std::shared_ptr<Job> job_;
+  // Peers pull the same wire as the master, so they share its side of the bus. Guarded by mutex_; the engine
+  // thread takes a copy with each job.
+  std::map<uint8_t, Peer> peers_, jobPeers_;
 
   std::mutex mutex_;
   std::condition_variable cv_;

@@ -1,4 +1,4 @@
-import { BRIDGE_PROTOCOL_VERSION, BridgeClient, Cmd, encodeDeviceAdd, encodeFault, encodeFrame, encodeMeasure, encodeReadClear, encodeSetTiming, I2cFault, I2cKind, MemSpace, TraceDecoder, type BridgeInfo, type BridgeStats, type I2cTraceRecord } from '@shared/i2cBridge'
+import { BRIDGE_PROTOCOL_VERSION, BridgeClient, Cmd, encodeDeviceAdd, encodeFault, encodeFrame, encodeMeasure, encodePaging, encodeReadClear, encodeRegWidth, encodeSetTiming, encodeWriteClear, I2cFault, I2cKind, MemSpace, TraceDecoder, type BridgeInfo, type BridgeStats, type I2cTraceRecord } from '@shared/i2cBridge'
 import {
   buildResetImage,
   buildWriteMask,
@@ -23,6 +23,8 @@ const HELLO_ATTEMPTS = 25
 const TRACE_FLUSH_MS = 100
 
 const FAULTS_NEED_FIRMWARE = (firmware: string): string => `Simulated faults need bridge firmware 0.5 or newer (this one is ${firmware}). Flash the firmware from the firmware folder.`
+
+const LISTEN_NEEDS_FIRMWARE = (firmware: string): string => `Listening without answering needs bridge firmware 0.10 or newer (this one is ${firmware}). Flash the firmware from the firmware folder.`
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 
@@ -142,6 +144,28 @@ export class I2cSimulator {
     return this.status()
   }
 
+  /**
+   * Listen only on or off, also while running. Before the devices of the app go back on the bus the real ones
+   * have to be gone from it: two devices answering on one address is the user's to avoid.
+   */
+  async setListenOnly(on: boolean): Promise<I2cSimStatus> {
+    if (this.settings) this.settings = { ...this.settings, listenOnly: on }
+    if (this.client && this.ready && this.bridge) {
+      if (this.bridge.firmwareMinor < 10) {
+        if (on) this.error = LISTEN_NEEDS_FIRMWARE(this.bridge.firmware)
+      } else {
+        try {
+          await this.client.request(Cmd.LISTEN, Uint8Array.of(on ? 1 : 0))
+          if (this.stats) this.stats = { ...this.stats, listenOnly: on }
+        } catch (e) {
+          this.error = errText(e)
+        }
+      }
+      this.events.status(this.status())
+    }
+    return this.status()
+  }
+
   /** Changes device memory behind the back of the I2C master, atomically per `maxAtomicWrite` bytes. */
   async writeMemory(id: string, offset: number, data: Uint8Array): Promise<void> {
     const device = this.applied.get(id)
@@ -220,6 +244,11 @@ export class I2cSimulator {
       await client.request(Cmd.RESET)
       this.applied.clear()
       this.lastSeq.clear()
+      // Before the first device goes on the bus: a bridge that should only listen must not answer even once.
+      if (this.settings?.listenOnly) {
+        if (info.firmwareMinor < 10) throw new Error(LISTEN_NEEDS_FIRMWARE(info.firmware))
+        await client.request(Cmd.LISTEN, Uint8Array.of(1))
+      }
       await this.sync(client)
       await client.request(Cmd.TRACE, Uint8Array.of(this.settings?.trace ? 1 : 0))
       if (gen !== this.generation || client !== this.client) return
@@ -299,6 +328,9 @@ export class I2cSimulator {
     if (type.memSize > bridge.maxMemory) throw new Error(`${type.name} needs more memory than the bridge offers`)
     if (type.writePairs && bridge.firmwareMinor < 2) throw new Error(`${type.name} needs bridge firmware 0.2 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     if ((type.readClear || type.measure) && bridge.firmwareMinor < 3) throw new Error(`${type.name} needs bridge firmware 0.3 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
+    if ((type.pageRegister !== undefined || type.writeClear) && bridge.firmwareMinor < 7) throw new Error(`${type.name} needs bridge firmware 0.7 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
+    if (type.measure?.clearAtStart && bridge.firmwareMinor < 8) throw new Error(`${type.name} needs bridge firmware 0.8 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
+    if (type.registerBytes && type.registerBytes > 1 && bridge.firmwareMinor < 9) throw new Error(`${type.name} needs bridge firmware 0.9 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     const faulty = deviceFaults(d).noAnswer.count > 0
     if (faulty && bridge.firmwareMinor < 5) throw new Error(FAULTS_NEED_FIRMWARE(bridge.firmware))
     const added = await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: d.address, kind: type.kind, regAddrBytes: type.regAddrBytes, autoIncrement: type.autoIncrement, writePairs: type.writePairs, memSize: type.memSize, timing: d.timing }))
@@ -308,7 +340,10 @@ export class I2cSimulator {
       for (const run of nonDefaultRuns(buildWriteMask(type), 0xff, bridge.maxAtomicWrite)) await client.writeMemory(d.address, run.offset, run.bytes, bridge.maxAtomicWrite, MemSpace.WRITE_MASK)
       for (const run of nonDefaultRuns(buildResetImage(type), 0x00, bridge.maxAtomicWrite)) await client.writeMemory(d.address, run.offset, run.bytes, bridge.maxAtomicWrite)
     }
+    if (type.pageRegister !== undefined) await client.request(Cmd.DEV_PAGING, encodePaging(d.address, type.pageRegister))
+    if (type.registerBytes && type.registerBytes > 1) await client.request(Cmd.DEV_REG_WIDTH, encodeRegWidth(d.address, type.registerBytes))
     if (type.readClear) await client.request(Cmd.DEV_READ_CLEAR, encodeReadClear(d.address, type.readClear))
+    if (type.writeClear) await client.request(Cmd.DEV_WRITE_CLEAR, encodeWriteClear(d.address, type.writeClear))
     if (type.measure) {
       await client.request(Cmd.DEV_MEASURE, encodeMeasure(d.address, type.measure))
       this.measureUs.set(d.address, type.measure.delayUs)

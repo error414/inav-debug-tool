@@ -195,6 +195,7 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
     case CMD_RESET: {
       engine_.setTrace(false);
       if (!removeAll()) return reply(cmd, seq, ST_BUSY);
+      engine_.setListenOnly(false);  // only now: no device is left that could start answering
       uint32_t scratch[64];
       while (engine_.readTrace(scratch, 64)) {
       }
@@ -207,7 +208,7 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       wr32(out + 8, engine_.timeouts);
       wr32(out + 12, engine_.traceDropped());
       wr32(out + 16, pf_.millis());
-      out[20] = engine_.traceOn();
+      out[20] = (engine_.traceOn() ? 1 : 0) | (engine_.listenOnly() ? 2 : 0);
       uint32_t n = 0;
       uint8_t* q = out + 22;
       for (Device* d : devices_) {
@@ -229,7 +230,24 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
 
     case CMD_TRACE: {
       if (len != 1) return reply(cmd, seq, ST_BAD_ARG);
+      if (p[0] && !engine_.traceOn()) {
+        // What was left in the ring when the trace was switched off is the torn end of an old transaction.
+        uint32_t scratch[64];
+        while (engine_.readTrace(scratch, 64)) {
+        }
+      }
       engine_.setTrace(p[0] != 0);
+      return reply(cmd, seq, ST_OK);
+    }
+
+    case CMD_LISTEN: {
+      // on: the bridge acknowledges nothing, its devices included, and only watches the bus
+      if (len != 1) return reply(cmd, seq, ST_BAD_ARG);
+      engine_.setListenOnly(p[0] != 0);
+      // The I2C core reads the switch with every address byte. Wait for the bus to go idle, so that the answer
+      // means "from the next transaction on".
+      Op op;
+      exec(op);
       return reply(cmd, seq, ST_OK);
     }
 
@@ -237,7 +255,7 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       // addr, kind, regAddrBytes, flags, memSize u16, timing
       if (len != 6 + TIMING_BYTES) return reply(cmd, seq, ST_BAD_ARG);
       const uint8_t addr = p[0], kind = p[1];
-      const uint32_t memSize = kind == KIND_SSD1306 ? SSD1306_MEM : kind == KIND_PCF8574 ? PCF8574_MEM : rd16(p + 4);
+      const uint32_t memSize = isOled(kind) ? oledMemSize(kind) : kind == KIND_PCF8574 ? PCF8574_MEM : rd16(p + 4);
       // 0x00-0x07 and 0x78-0x7F are reserved by the I2C specification.
       if (addr < 0x08 || addr > 0x77 || kind >= KIND_COUNT || p[2] > 2 || memSize == 0 || memSize > MAX_MEM) return reply(cmd, seq, ST_BAD_ARG);
       if (kind == KIND_SAMPLE && memSize <= SAMPLE_DATA) return reply(cmd, seq, ST_BAD_ARG);
@@ -270,6 +288,12 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       d->timing = timing;
       memset(d->wmask, 0xFF, memSize);
       if (kind == KIND_SSD1306) ssd1306Reset(d->mem);
+      else if (isOled(kind)) {
+        sh110xReset(d->mem, kind);
+        d->oledState = (uint16_t)(memSize - OLED_TAIL);
+        d->oledCols = kind == KIND_SH1106 ? SH1106_COLS : 128;
+        d->oledPages = kind == KIND_SH1107 ? SH1107_PAGES : 8;
+      }
       else memset(d->mem, kind == KIND_PCF8574 ? 0xFF : 0, memSize);  // PCF8574: all pins high after power-on
 
       Op op;
@@ -352,14 +376,17 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
 
     case CMD_DEV_MEASURE: {
       // addr alone switches it off; otherwise addr, trigReg u16, trigMask, trigValue, delayUs u32, clearReg u16,
-      // clearMask, setReg u16, setMask, condReg u16, condMask, copyDst u16, copySrc u16, copyLen
-      if (len != 1 && len != 23) return reply(cmd, seq, ST_BAD_ARG);
+      // clearMask, setReg u16, setMask, condReg u16, condMask, copyDst u16, copySrc u16, copyLen,
+      // and optionally flags (bit 0: the clear bits are cleared at the start, not at the end)
+      if (len != 1 && len != 23 && len != 24) return reply(cmd, seq, ST_BAD_ARG);
+      if (len == 24 && (p[23] & ~1)) return reply(cmd, seq, ST_BAD_ARG);
       Device* d = find(p[0]);
       if (!d) return reply(cmd, seq, ST_NO_DEVICE);
       if (d->kind != KIND_REGMAP) return reply(cmd, seq, ST_BAD_ARG);
       Measure ms;
-      if (len == 23) {
+      if (len >= 23) {
         ms.enabled = true;
+        ms.clearAtStart = len == 24 && (p[23] & 1);
         ms.trigReg = rd16(p + 1);
         ms.trigMask = p[3];
         ms.trigValue = p[4];
@@ -402,6 +429,69 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       op.dst = (uint8_t*)&d->faults;
       op.src = (const uint8_t*)&faults;
       op.len = sizeof(Faults);
+      return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
+    }
+
+    case CMD_DEV_WRITE_CLEAR: {
+      // addr, then per rule: reg u16, mask u8, target u16, target mask u8. Replaces all rules of the device.
+      if (len < 1 || (len - 1) % 6 || (len - 1) / 6 > MAX_WRITE_CLEAR) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      if (d->kind != KIND_REGMAP) return reply(cmd, seq, ST_BAD_ARG);
+      WriteClearSet set;
+      set.count = (uint8_t)((len - 1) / 6);
+      for (uint32_t i = 0; i < set.count; i++) {
+        const uint8_t* q = p + 1 + 6 * i;
+        WriteClear& w = set.rules[i];
+        w.reg = rd16(q);
+        w.mask = q[2];
+        w.target = rd16(q + 3);
+        w.targetMask = q[5];
+        if (w.reg >= d->memSize || w.target >= d->memSize) return reply(cmd, seq, ST_RANGE);
+      }
+      Op op;
+      op.type = OP_COPY;
+      op.dst = (uint8_t*)&d->writeClear;
+      op.src = (const uint8_t*)&set;
+      op.len = sizeof(WriteClearSet);
+      return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
+    }
+
+    case CMD_DEV_PAGING: {
+      // addr alone switches it off; otherwise addr, page register u8
+      if (len != 1 && len != 2) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      // Pages are 256 registers each, so the register address has one byte and page 0 must be there in full.
+      if (d->kind != KIND_REGMAP || d->regAddrBytes != 1 || d->memSize < 256) return reply(cmd, seq, ST_BAD_ARG);
+      if (len == 2 && d->regWidth > 1) return reply(cmd, seq, ST_BAD_ARG);
+      Paging paging;
+      if (len == 2) {
+        paging.enabled = true;
+        paging.reg = p[1];
+      }
+      Op op;
+      op.type = OP_COPY;
+      op.dst = (uint8_t*)&d->paging;
+      op.src = (const uint8_t*)&paging;
+      op.len = sizeof(Paging);
+      return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
+    }
+
+    case CMD_DEV_REG_WIDTH: {
+      // addr, bytes per register address (1 = plain register map)
+      if (len != 2 || p[1] < 1 || p[1] > MAX_REG_WIDTH) return reply(cmd, seq, ST_BAD_ARG);
+      Device* d = find(p[0]);
+      if (!d) return reply(cmd, seq, ST_NO_DEVICE);
+      if (p[1] > 1) {
+        const bool plain = d->kind == KIND_REGMAP && d->regAddrBytes == 1 && (d->flags & DEV_FLAG_AUTO_INCREMENT) && !(d->flags & DEV_FLAG_WRITE_PAIRS) && !d->paging.enabled;
+        if (!plain || d->memSize < p[1]) return reply(cmd, seq, ST_BAD_ARG);
+      }
+      Op op;
+      op.type = OP_COPY;
+      op.dst = &d->regWidth;
+      op.src = p + 1;
+      op.len = 1;
       return reply(cmd, seq, exec(op) ? ST_OK : ST_BUSY);
     }
 

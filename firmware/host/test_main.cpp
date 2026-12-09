@@ -348,6 +348,190 @@ static void testSensorRules() {
   CHECK(memRead(0x0E, 0x0A, 1).data == Bytes({0x01}));
 }
 
+/** A sensor with register pages and an interrupt it takes back on command, set up the way the app sets up a VL53L0X. */
+static void testPagesAndWriteClear() {
+  SECTION("register pages and write-to-clear rules");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x29, KIND_REGMAP, 0x300) == ST_OK);
+  CHECK(addDevice(0x3C, KIND_SSD1306, 0) == ST_OK);
+  CHECK(addDevice(0x57, KIND_REGMAP, 4096, 2) == ST_OK);
+  CHECK(addDevice(0x58, KIND_REGMAP, 64) == ST_OK);
+  CHECK(request(CMD_DEV_PAGING, {0x3C, 0xFF}).status == ST_BAD_ARG);  // register maps only
+  CHECK(request(CMD_DEV_PAGING, {0x57, 0xFF}).status == ST_BAD_ARG);  // 16-bit register address
+  CHECK(request(CMD_DEV_PAGING, {0x58, 0x3F}).status == ST_BAD_ARG);  // less than one page
+  CHECK(request(CMD_DEV_PAGING, {0x2A, 0xFF}).status == ST_NO_DEVICE);
+  CHECK(request(CMD_DEV_PAGING, {0x29, 0xFF, 0x00}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_WRITE_CLEAR, {0x3C}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_WRITE_CLEAR, {0x2A}).status == ST_NO_DEVICE);
+  CHECK(request(CMD_DEV_WRITE_CLEAR, {0x29, 0x0B, 0x00, 0x01}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_WRITE_CLEAR, {0x29, 0x0B, 0x00, 0x01, 0x13, 0x03, 0x07}).status == ST_RANGE);  // target 0x313
+
+  // Without pages the page register is a register like any other.
+  CHECK(memWrite(0x29, 0x000, {0xA0}) == ST_OK);
+  CHECK(memWrite(0x29, 0x100, {0xA1}) == ST_OK);
+  CHECK(memWrite(0x29, 0x200, {0xA2}) == ST_OK);
+  CHECK(bus.write(0x29, {0xFF, 0x01}).ok);
+  CHECK(bus.read(0x29, {0x00}, 1).data == Bytes({0xA0}));
+  CHECK(bus.write(0x29, {0xFF, 0x00}).ok);
+
+  // Register 0xFF selects the page: register r of page n is memory n * 256 + r.
+  CHECK(request(CMD_DEV_PAGING, {0x29, 0xFF}).status == ST_OK);
+  CHECK(bus.read(0x29, {0x00}, 1).data == Bytes({0xA0}));
+  CHECK(bus.write(0x29, {0xFF, 0x01}).ok);
+  CHECK(bus.read(0x29, {0x00}, 1).data == Bytes({0xA1}));
+  CHECK(bus.write(0x29, {0x91, 0x3C}).ok);
+  CHECK(memRead(0x29, 0x191, 1).data == Bytes({0x3C}));
+  CHECK(memRead(0x29, 0x091, 1).data == Bytes({0x00}));
+  // The page register is the same register on every page, and the write mask goes by the memory index.
+  CHECK(bus.read(0x29, {0xFF}, 1).data == Bytes({0x01}));
+  CHECK(memRead(0x29, 0x0FF, 1).data == Bytes({0x01}));
+  CHECK(memRead(0x29, 0x1FF, 1).data == Bytes({0x00}));
+  CHECK(memWrite(0x29, 0x120, {0x00}, SPACE_WRITE_MASK) == ST_OK);
+  CHECK(bus.write(0x29, {0x20, 0x77}).ok);
+  CHECK(memRead(0x29, 0x120, 1).data == Bytes({0x00}));
+  CHECK(bus.write(0x29, {0xFF, 0x00}).ok);
+  CHECK(bus.write(0x29, {0x20, 0x77}).ok);
+  CHECK(memRead(0x29, 0x020, 1).data == Bytes({0x77}));
+  // The pointer wraps inside the page; a page written in the middle of a write applies to the bytes after it.
+  CHECK(memWrite(0x29, 0x1FE, {0xEE}) == ST_OK);
+  CHECK(bus.write(0x29, {0xFF, 0x01}).ok);
+  CHECK(bus.read(0x29, {0xFE}, 3).data == Bytes({0xEE, 0x01, 0xA1}));
+  CHECK(bus.write(0x29, {0xFE, 0x11, 0x02, 0x22}).ok);
+  CHECK(memRead(0x29, 0x1FE, 1).data == Bytes({0x11}));
+  CHECK(memRead(0x29, 0x200, 1).data == Bytes({0x22}));
+  // A page past the end of the memory wraps round to the pages that are there.
+  CHECK(bus.write(0x29, {0xFF, 0x04}).ok);
+  CHECK(bus.read(0x29, {0x00}, 1).data == Bytes({0xA1}));
+  CHECK(bus.write(0x29, {0xFF, 0x00}).ok);
+
+  // Writing bit 0 of 0x0B clears bits 0-2 of 0x13. A measurement is started by bit 0 of 0x00 and sets bit 2 of
+  // 0x13 after 5 ms; the same register number on page 1 is another register and starts nothing.
+  CHECK(request(CMD_DEV_WRITE_CLEAR, {0x29, 0x0B, 0x00, 0x01, 0x13, 0x00, 0x07}).status == ST_OK);
+  constexpr uint32_t DELAY_US = 5000;
+  Bytes ms = {0x29};
+  put16(ms, 0x00);
+  ms.insert(ms.end(), {0x01, 0x01});
+  put32(ms, DELAY_US);
+  put16(ms, 0x00);
+  ms.push_back(0x01);
+  put16(ms, 0x13);
+  ms.push_back(0x04);
+  put16(ms, 0x00);
+  ms.push_back(0x00);
+  put16(ms, 0x1E);
+  put16(ms, 0x2F0);
+  ms.push_back(2);
+  CHECK(request(CMD_DEV_MEASURE, ms).status == ST_OK);
+  CHECK(memWrite(0x29, 0x2F0, {0x03, 0xE8}) == ST_OK);
+  CHECK(memWrite(0x29, 0x000, {0x00}) == ST_OK);
+
+  auto wait = [](uint32_t micros) {
+    const uint64_t t0 = bus.ticks();
+    while (us(bus.ticks() - t0) < micros) std::this_thread::yield();
+  };
+  CHECK(bus.write(0x29, {0xFF, 0x01}).ok);
+  CHECK(bus.write(0x29, {0x00, 0x01}).ok);
+  CHECK(bus.write(0x29, {0xFF, 0x00}).ok);
+  wait(3 * DELAY_US);
+  CHECK(memRead(0x29, 0x100, 1).data == Bytes({0x01}));
+  CHECK(bus.read(0x29, {0x13}, 1).data == Bytes({0x00}));
+  CHECK(bus.write(0x29, {0x00, 0x01}).ok);
+  wait(3 * DELAY_US);
+  CHECK(bus.read(0x29, {0x00}, 1).data == Bytes({0x00}));
+  CHECK(bus.read(0x29, {0x13}, 1).data == Bytes({0x04}));
+  CHECK(bus.read(0x29, {0x1E}, 2).data == Bytes({0x03, 0xE8}));
+  // Reading does not take the interrupt back, a write without the bit does not either, the command does.
+  CHECK(bus.read(0x29, {0x13}, 1).data == Bytes({0x04}));
+  CHECK(memWrite(0x29, 0x013, {0x1F}) == ST_OK);
+  CHECK(bus.write(0x29, {0x0B, 0x02}).ok);
+  CHECK(bus.read(0x29, {0x13}, 1).data == Bytes({0x1F}));
+  const uint32_t seq = memRead(0x29, 0, 1).seq;
+  CHECK(bus.write(0x29, {0x0B, 0x01}).ok);
+  CHECK(bus.read(0x29, {0x13}, 1).data == Bytes({0x18}));
+  const Mem m = memRead(0x29, 0x0B, 1);
+  CHECK(m.data == Bytes({0x01}) && m.seq == seq + 2);
+  // The same register number on another page is not the command.
+  CHECK(memWrite(0x29, 0x013, {0x04}) == ST_OK);
+  CHECK(bus.write(0x29, {0xFF, 0x01}).ok);
+  CHECK(bus.write(0x29, {0x0B, 0x01}).ok);
+  CHECK(bus.write(0x29, {0xFF, 0x00}).ok);
+  CHECK(bus.read(0x29, {0x13}, 1).data == Bytes({0x04}));
+
+  // A start bit that only says "taken": it reads 0 right after the write, the result comes when the time is up.
+  // Starting again while the measurement runs does not stop it from ending.
+  Bytes early = ms;
+  early.push_back(0x02);
+  CHECK(request(CMD_DEV_MEASURE, early).status == ST_BAD_ARG);  // unknown flag
+  early.back() = 0x01;
+  CHECK(request(CMD_DEV_MEASURE, early).status == ST_OK);
+  CHECK(bus.write(0x29, {0x0B, 0x01}).ok);
+  CHECK(memWrite(0x29, 0x2F0, {0x00, 0x57}) == ST_OK);
+  const sim::Result go = bus.write(0x29, {0x00, 0x01});
+  const sim::Result bit = bus.read(0x29, {0x00}, 1);
+  const sim::Result irq = bus.read(0x29, {0x13}, 1);
+  CHECK(go.ok && bit.data == Bytes({0x00}));
+  if (irq.endTick < go.startTick + (uint64_t)DELAY_US * hal::TICKS_PER_US) CHECK(irq.data == Bytes({0x00}));
+  CHECK(bus.write(0x29, {0x00, 0x01}).ok);
+  wait(3 * DELAY_US);
+  CHECK(bus.read(0x29, {0x13}, 1).data == Bytes({0x04}));
+  CHECK(bus.read(0x29, {0x1E}, 2).data == Bytes({0x00, 0x57}));
+  CHECK(memWrite(0x29, 0x013, {0x04}) == ST_OK);
+
+  // Both switched off again: plain registers.
+  CHECK(request(CMD_DEV_WRITE_CLEAR, {0x29}).status == ST_OK);
+  CHECK(bus.write(0x29, {0x0B, 0x01}).ok);
+  CHECK(bus.read(0x29, {0x13}, 1).data == Bytes({0x04}));
+  CHECK(request(CMD_DEV_PAGING, {0x29}).status == ST_OK);
+  CHECK(bus.write(0x29, {0xFF, 0x01}).ok);
+  CHECK(bus.read(0x29, {0x00}, 1).data == Bytes({0x00}));
+  CHECK(bus.read(0x29, {0xFF}, 2).data == Bytes({0x01, 0x01}));  // on to memory 0x100
+}
+
+/** 16-bit registers behind a one-byte pointer, set up the way the app sets up an LM75. */
+static void testRegisterWidth() {
+  SECTION("registers of more than one byte");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x48, KIND_REGMAP, 8) == ST_OK);
+  CHECK(addDevice(0x3C, KIND_SSD1306, 0) == ST_OK);
+  CHECK(addDevice(0x57, KIND_REGMAP, 4096, 2) == ST_OK);
+  CHECK(addDevice(0x29, KIND_REGMAP, 512) == ST_OK);
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x3C, 2}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x57, 2}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x48, 0}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x48, 17}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x48, 9}).status == ST_BAD_ARG);  // wider than the memory
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x49, 2}).status == ST_NO_DEVICE);
+  // Not together with register pages, whichever comes first.
+  CHECK(request(CMD_DEV_PAGING, {0x29, 0xFF}).status == ST_OK);
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x29, 2}).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_PAGING, {0x29}).status == ST_OK);
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x29, 2}).status == ST_OK);
+  CHECK(request(CMD_DEV_PAGING, {0x29, 0xFF}).status == ST_BAD_ARG);
+
+  // Register r is memory 2r and 2r + 1: temperature, configuration (one byte, 5 bits), THYST, TOS.
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x48, 2}).status == ST_OK);
+  CHECK(memWrite(0x48, 0, {0x00, 0x00, 0x1F, 0x00}, SPACE_WRITE_MASK) == ST_OK);
+  CHECK(memWrite(0x48, 0, {0x19, 0x80, 0x00, 0x00, 0x4B, 0x00, 0x50, 0x00}) == ST_OK);
+  // A read without a pointer first: register 0. The bytes go round inside the register.
+  CHECK(bus.read(0x48, {}, 2).data == Bytes({0x19, 0x80}));
+  CHECK(bus.read(0x48, {0x00}, 5).data == Bytes({0x19, 0x80, 0x19, 0x80, 0x19}));
+  CHECK(bus.read(0x48, {0x03}, 2).data == Bytes({0x50, 0x00}));
+  // The pointer stays where it was put, and every read starts at the first byte again.
+  CHECK(bus.read(0x48, {}, 1).data == Bytes({0x50}));
+  CHECK(bus.read(0x48, {}, 2).data == Bytes({0x50, 0x00}));
+  // Writes: both bytes of a register, one byte of a one-byte register with only some bits writable.
+  CHECK(bus.write(0x48, {0x02, 0x46, 0x80}).ok);
+  CHECK(bus.write(0x48, {0x01, 0xFF, 0xFF}).ok);
+  CHECK(bus.write(0x48, {0x00, 0x11, 0x22}).ok);  // read-only
+  CHECK(memRead(0x48, 0, 8).data == Bytes({0x19, 0x80, 0x1F, 0x00, 0x46, 0x80, 0x50, 0x00}));
+  CHECK(bus.read(0x48, {0x01}, 2).data == Bytes({0x1F, 0x00}));
+  // A pointer past the last register wraps round with the memory.
+  CHECK(bus.read(0x48, {0x06}, 2).data == Bytes({0x46, 0x80}));
+  // Back to one byte per address: a plain register map with auto-increment.
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x48, 1}).status == ST_OK);
+  CHECK(bus.read(0x48, {0x04}, 3).data == Bytes({0x46, 0x80, 0x50}));
+}
+
 static void testTiming() {
   SECTION("timing");
   CHECK(request(CMD_RESET).status == ST_OK);
@@ -516,6 +700,76 @@ static void testSsd1306() {
   CHECK(memRead(0x3C, SSD1306_UNKNOWN, 5).data == Bytes({3, 0xF0, 0xF0, 0xE4, 0xF0}));
 }
 
+static void testSh110x() {
+  SECTION("SH1106 / SH1107");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x3C, KIND_SH1106, 0) == ST_OK);
+  CHECK(addDevice(0x3D, KIND_SH1107, 0) == ST_OK);
+  Mem m = memRead(0x3C, SH1106_RAM, 32);
+  CHECK(m.status == ST_OK && m.data[S_CONTRAST] == 0x80 && m.data[S_MULTIPLEX] == 63 && m.data[S_ADDR_MODE] == 2 && m.data[S_COL_END] == 131);
+  m = memRead(0x3D, SH1107_RAM, 32);
+  CHECK(m.status == ST_OK && m.data[S_MULTIPLEX] == 127 && m.data[S_PAGE_END] == 15 && m.data[S_DISPLAY_ON] == 0);
+  // The low nibble of the status byte is what INAV tells the controllers apart by.
+  CHECK(bus.read(0x3C, {}, 1).data == Bytes({0x48}));
+  CHECK(bus.read(0x3D, {}, 1).data == Bytes({0x47}));
+
+  // SH1106, driven the way INAV does it: the SSD1306 initialisation, then page / column address and data.
+  CHECK(bus.write(0x3C, {0x80, 0xAE}).ok);
+  CHECK(bus.write(0x3C, {0x00, 0xD4, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40, 0x8D, 0x14, 0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF}).ok);
+  m = memRead(0x3C, SH1106_RAM, 32);
+  CHECK(m.data[S_DISPLAY_ON] == 1 && m.data[S_SEG_REMAP] == 1 && m.data[S_COM_SCAN_DEC] == 1 && m.data[S_CONTRAST] == 0xCF);
+  CHECK(m.data[S_PRECHARGE] == 0xF1 && m.data[S_VCOMH] == 0x40 && m.data[S_COM_PINS] == 0x12);
+  // 0xD4 and the charge pump command 0x8D are not SH1106 commands; their arguments are taken for commands.
+  CHECK(m.data[S_UNKNOWN_CMDS] == 3);
+  CHECK(memRead(0x3C, SH1106_RAM + 32, 4).data == Bytes({3, 0xD4, 0x80, 0x8D}));
+  CHECK(bus.read(0x3C, {}, 1).data == Bytes({0x08}));
+  // Page 2, column 2 (the first one of the panel): with re-map on, column c is stored at segment 131 - c.
+  CHECK(bus.write(0x3C, {0x00, 0xB2, 0x02, 0x10}).ok);
+  CHECK(bus.write(0x3C, {0x40, 0x01, 0x02, 0x03}).ok);
+  CHECK(memRead(0x3C, 2 * 132 + 131 - 4, 3).data == Bytes({0x03, 0x02, 0x01}));
+  // The column pointer stops at the last column and the page does not change.
+  CHECK(bus.write(0x3C, {0x00, 0xA0, 0xB7, 0x02, 0x18}).ok);  // column 130
+  CHECK(bus.write(0x3C, {0x40, 0x11, 0x22, 0x33, 0x44}).ok);
+  CHECK(memRead(0x3C, 7 * 132 + 130, 2).data == Bytes({0x11, 0x44}));
+  m = memRead(0x3C, SH1106_RAM, 32);
+  CHECK(m.data[S_COL] == 131 && m.data[S_PAGE] == 7 && get32(m.data, S_DATA_COUNT) == 7);
+  // The two halves of the column address are separate commands: with the pointer at the end of a row, the low
+  // half alone gives a column that does not exist, which must not spoil the address the high half completes.
+  CHECK(bus.write(0x3C, {0x00, 0xB0, 0x06, 0x10}).ok);
+  CHECK(bus.write(0x3C, {0x40, 0x5A}).ok);
+  CHECK(memRead(0x3C, 6, 1).data == Bytes({0x5A}));
+  CHECK(bus.write(0x3C, {0x00, 0xB7, 0x03, 0x18}).ok);  // back to where the pointer stopped
+  // The addressing modes and windows of the SSD1306 do not exist.
+  CHECK(bus.write(0x3C, {0x00, 0x20, 0x21, 0x22}).ok);
+  CHECK(memRead(0x3C, SH1106_RAM + S_UNKNOWN_CMDS, 1).data == Bytes({6}));
+  // DC-DC control with its argument, pump voltage, read-modify-write: known.
+  CHECK(bus.write(0x3C, {0x00, 0xAD, 0x8A, 0x32, 0xE0, 0xEE, 0xE3}).ok);
+  m = memRead(0x3C, SH1106_RAM, 32);
+  CHECK(m.data[S_CHARGE_PUMP] == 0x8A && m.data[S_UNKNOWN_CMDS] == 6);
+  CHECK(memRead(0x3C, 0, SH1106_MEM).data.size() == SH1106_MEM);
+
+  // SH1107: 16 pages, start line as a two byte command, page and vertical addressing.
+  CHECK(bus.write(0x3D, {0x00, 0xAE, 0xDC, 0x05, 0xA8, 0x7F, 0xD3, 0x60, 0xAD, 0x8A, 0xC8, 0xAF}).ok);
+  m = memRead(0x3D, SH1107_RAM, 32);
+  CHECK(m.data[S_START_LINE] == 5 && m.data[S_MULTIPLEX] == 127 && m.data[S_OFFSET] == 0x60 && m.data[S_COM_SCAN_DEC] == 1 && m.data[S_UNKNOWN_CMDS] == 0);
+  CHECK(bus.read(0x3D, {}, 1).data == Bytes({0x07}));
+  CHECK(bus.write(0x3D, {0x00, 0xBF, 0x0E, 0x17}).ok);  // page 15, column 126
+  CHECK(bus.write(0x3D, {0x40, 0xA1, 0xA2, 0xA3}).ok);
+  CHECK(memRead(0x3D, 15 * 128 + 126, 2).data == Bytes({0xA1, 0xA3}));
+  CHECK(bus.write(0x3D, {0x00, 0x21, 0xBE, 0x05, 0x10}).ok);  // vertical, page 14, column 5
+  CHECK(bus.write(0x3D, {0x40, 0x01, 0x02, 0x03}).ok);
+  CHECK(memRead(0x3D, 14 * 128 + 5, 1).data == Bytes({0x01}));
+  CHECK(memRead(0x3D, 15 * 128 + 5, 1).data == Bytes({0x02}));
+  CHECK(memRead(0x3D, 5, 1).data == Bytes({0x03}));
+  m = memRead(0x3D, SH1107_RAM, 32);
+  CHECK(m.data[S_ADDR_MODE] == 1 && m.data[S_COL] == 5 && m.data[S_PAGE] == 1);
+  // 0x40 is a start line on the other two controllers only.
+  CHECK(bus.write(0x3D, {0x00, 0x20, 0x40}).ok);
+  m = memRead(0x3D, SH1107_RAM, 32);
+  CHECK(m.data[S_ADDR_MODE] == 2 && m.data[S_START_LINE] == 5 && m.data[S_UNKNOWN_CMDS] == 1);
+  CHECK(memRead(0x3D, 0, SH1107_MEM).data.size() == SH1107_MEM);
+}
+
 static void testPcf8574() {
   SECTION("PCF8574");
   CHECK(request(CMD_RESET).status == ST_OK);
@@ -618,6 +872,93 @@ static void testTrace() {
     }
   }
   CHECK(request(CMD_TRACE, {0}).status == ST_OK);
+}
+
+/** Everything the bridge has traced since the last call. */
+static std::vector<uint32_t> takeTrace() {
+  txLog.clear();
+  link_->poll();
+  std::vector<uint32_t> e;
+  for (const Frame& f : parseFrames(txLog))
+    if (f.cmd == EVT_TRACE)
+      for (size_t i = 4; i + 4 <= f.payload.size(); i += 4) e.push_back(get32(f.payload, i));
+  return e;
+}
+
+static void testListen() {
+  SECTION("listening to other devices");
+  constexpr uint32_t START = (uint32_t)TR_START << 24, WR = (uint32_t)TR_WRITE << 24, RD = (uint32_t)TR_READ << 24, STOP = (uint32_t)TR_STOP << 24;
+  constexpr uint32_t ACK = TR_FLAG_ACK << 16, OTHER = (TR_FLAG_ACK | TR_FLAG_OTHER) << 16;
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x50, KIND_REGMAP, 16) == ST_OK);
+  CHECK(memWrite(0x50, 5, {0x77}) == ST_OK);
+  // A real device on the same bus: it takes two bytes of a write and refuses the third.
+  sim::Peer real;
+  real.readData = {0xDE, 0xAD, 0xBE};
+  real.writeAcks = 2;
+  bus.setPeer(0x1E, real);
+  CHECK(request(CMD_TRACE, {1}).status == ST_OK);
+  const uint32_t nacksBefore = get32(request(CMD_GET_STATS).data, 4);
+
+  // The bridge watches the conversation of the master with the real device and keeps out of it.
+  sim::Result r = bus.read(0x1E, {0x03}, 4);
+  CHECK(r.ok && r.data == Bytes({0xDE, 0xAD, 0xBE, 0xDE}) && r.stretchTicks == 0);
+  r = bus.write(0x1E, {0x01, 0x02, 0x03, 0x04});
+  CHECK(!r.ok && r.stretchTicks == 0);
+  CHECK(!bus.write(0x22, {0x00}).ok);
+  std::vector<uint32_t> e = takeTrace();
+  CHECK(e.size() == 19);
+  if (e.size() == 19) {
+    CHECK(e[0] == (START | OTHER | 0x3C));
+    CHECK(e[2] == (WR | ACK | 0x03));
+    CHECK(e[3] == (START | OTHER | 0x3D));
+    CHECK(e[5] == (RD | ACK | 0xDE) && e[6] == (RD | ACK | 0xAD) && e[7] == (RD | ACK | 0xBE));
+    CHECK(e[8] == (RD | 0xDE));  // the master does not acknowledge the last byte
+    CHECK(e[9] == STOP);
+    CHECK(e[10] == (START | OTHER | 0x3C));
+    CHECK(e[12] == (WR | ACK | 0x01) && e[13] == (WR | ACK | 0x02));
+    CHECK(e[14] == (WR | 0x03));  // refused by the device, the master stops
+    CHECK(e[15] == STOP);
+    CHECK(e[16] == (START | 0x44) && e[18] == STOP);
+  }
+  // Only the address nobody answered counts as unanswered.
+  CHECK(get32(request(CMD_GET_STATS).data, 4) == nacksBefore + 1);
+
+  // Listen only: the bridge does not answer for its own devices either.
+  CHECK(request(CMD_LISTEN, {}).status == ST_BAD_ARG);
+  CHECK(request(CMD_LISTEN, {1}).status == ST_OK);
+  CHECK(request(CMD_GET_STATS).data[20] == 3);
+  CHECK(!bus.read(0x50, {0x05}, 1).ok);
+  e = takeTrace();
+  CHECK(e.size() == 3 && e[0] == (START | 0xA0) && e[2] == STOP);
+  // A real device at the address of a simulated one: its answers are traced, the simulated one stays as it was.
+  sim::Peer twin;
+  twin.readData = {0x11, 0x22};
+  bus.setPeer(0x50, twin);
+  r = bus.read(0x50, {0x05}, 2);
+  CHECK(r.ok && r.data == Bytes({0x11, 0x22}) && r.stretchTicks == 0);
+  CHECK(bus.write(0x50, {0x05, 0x99}).ok);
+  e = takeTrace();
+  CHECK(e.size() == 13);
+  if (e.size() == 13) {
+    CHECK(e[0] == (START | OTHER | 0xA0) && e[2] == (WR | ACK | 0x05));
+    CHECK(e[3] == (START | OTHER | 0xA1) && e[5] == (RD | ACK | 0x11) && e[6] == (RD | 0x22) && e[7] == STOP);
+    CHECK(e[8] == (START | OTHER | 0xA0) && e[10] == (WR | ACK | 0x05) && e[11] == (WR | ACK | 0x99) && e[12] == STOP);
+  }
+  CHECK(memRead(0x50, 5, 1).data == Bytes({0x77}));
+  const Bytes stats = request(CMD_GET_STATS).data;
+  CHECK(stats.size() >= 22 + 26 && stats[22] == 0x50 && get32(stats, 22 + 6) == 0);  // no transaction of the device
+
+  // Back to simulating, once the real device is gone.
+  bus.removePeer(0x50);
+  bus.removePeer(0x1E);
+  CHECK(request(CMD_LISTEN, {0}).status == ST_OK);
+  r = bus.read(0x50, {0x05}, 1);
+  CHECK(r.ok && r.data == Bytes({0x77}));
+  // RESET ends listening too.
+  CHECK(request(CMD_LISTEN, {1}).status == ST_OK);
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(request(CMD_GET_STATS).data[20] == 0);
 }
 
 static void testRecovery() {
@@ -729,12 +1070,16 @@ int main() {
   testWideAddress();
   testWritePairs();
   testSensorRules();
+  testPagesAndWriteClear();
+  testRegisterWidth();
   testTiming();
   testFaults();
   testSsd1306();
+  testSh110x();
   testPcf8574();
   testSample();
   testTrace();
+  testListen();
   testRecovery();
   for (uint32_t hz : {100000u, 400000u, 800000u}) testAtomicity(hz);
 

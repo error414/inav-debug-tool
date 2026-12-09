@@ -39,6 +39,7 @@ const api: MspDebugApi = {
   i2cStop: () => ipcRenderer.invoke('i2c:stop'),
   i2cSetDevices: (devices) => ipcRenderer.invoke('i2c:devices', devices),
   i2cSetTrace: (on) => ipcRenderer.invoke('i2c:trace', on),
+  i2cSetListenOnly: (on) => ipcRenderer.invoke('i2c:listen', on),
   i2cWriteMemory: (id, offset, data) => ipcRenderer.invoke('i2c:write', id, offset, data),
   i2cStatus: () => ipcRenderer.invoke('i2c:status'),
   i2cMemory: () => ipcRenderer.invoke('i2c:memory'),

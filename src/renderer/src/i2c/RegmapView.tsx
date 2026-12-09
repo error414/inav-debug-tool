@@ -187,11 +187,15 @@ export function DeviceConditions({ device, type, memory, onParams, onGenerators,
 /** The named registers of a register-map device with their current contents. */
 export function RegisterTable({ type, memory }: { type: I2cDeviceType; memory: Uint8Array }): ReactNode {
   const access = (a: I2cDeviceType['defaultAccess']): string => (a === 'rw' ? 'R/W' : a === 'ro' ? 'R' : `R/W ${hex(a)}`)
+  // With register pages the memory holds page after page: show the page in front of the register address.
+  // With wide registers the memory holds several bytes per register address.
+  const address = (offset: number): string =>
+    type.registerBytes && type.registerBytes > 1 ? hex(Math.floor(offset / type.registerBytes)) : type.pageRegister !== undefined && offset > 0xff ? `${offset >> 8}:${hex(offset & 0xff)}` : hex(offset)
   return (
     <table className="regs body-small selectable">
       <thead>
         <tr>
-          <th>Addr</th>
+          <th title={type.pageRegister !== undefined ? 'Register address; on another page than 0 as page:address' : undefined}>Addr</th>
           <th>Register</th>
           <th title="What the flight controller may do. A hex number is the mask of the bits it can write.">Access</th>
           <th>Value</th>
@@ -200,7 +204,7 @@ export function RegisterTable({ type, memory }: { type: I2cDeviceType; memory: U
       <tbody>
         {type.registers.map((r) => (
           <tr key={r.name} title={r.description}>
-            <td className="mono">{hex(r.offset)}</td>
+            <td className="mono">{address(r.offset)}</td>
             <td>{r.name}</td>
             <td className="mono muted">{access(r.access)}</td>
             <td className="mono">

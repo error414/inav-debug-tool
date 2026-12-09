@@ -1,9 +1,12 @@
-import { SSD1306_MEM_SIZE, SSD1306_STATE_END, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_MAX, SSD1306_UNKNOWN_OFFSET } from './i2cDevices'
+import { OLED_STATE_SIZE, oledRamSize, SSD1306_GEOMETRY, SSD1306_UNKNOWN_MAX, type OledGeometry } from './i2cDevices'
 
 export const SSD1306_WIDTH = 128
 export const SSD1306_HEIGHT = 64
 
-/** Controller state the bridge keeps behind the display RAM (firmware/src/device.h, Ssd1306State). */
+/**
+ * Controller state the bridge keeps behind the display RAM (firmware/src/device.h, Ssd1306State). The SH1106 and
+ * SH1107 use the same bytes; what they do not have (addressing windows, scrolling) stays at its reset value.
+ */
 export interface Ssd1306State {
   displayOn: boolean
   contrast: number
@@ -27,6 +30,7 @@ export interface Ssd1306State {
   precharge: number
   comPins: number
   vcomh: number
+  /** SSD1306: argument of the charge pump command (0x8D). SH1106, SH1107: argument of DC-DC control (0xAD). */
   chargePump: number
   scrolling: boolean
   unknownCommands: number
@@ -37,14 +41,16 @@ export interface Ssd1306State {
   dataCount: number
 }
 
-export function decodeSsd1306State(mem: Uint8Array): Ssd1306State {
-  if (mem.length < SSD1306_STATE_END) throw new Error('SSD1306 memory image is too short')
-  const s = mem.subarray(SSD1306_STATE_OFFSET)
+export function decodeOledState(mem: Uint8Array, geometry: OledGeometry): Ssd1306State {
+  const stateOffset = oledRamSize(geometry)
+  const unknownOffset = stateOffset + OLED_STATE_SIZE
+  if (mem.length < unknownOffset) throw new Error(`${geometry.controller} memory image is too short`)
+  const s = mem.subarray(stateOffset)
   let unknownLog: number[] | null = null
-  if (mem.length >= SSD1306_MEM_SIZE) {
+  if (mem.length >= unknownOffset + 1 + SSD1306_UNKNOWN_MAX) {
     const kept = Math.min(s[22], SSD1306_UNKNOWN_MAX)
-    const next = mem[SSD1306_UNKNOWN_OFFSET]
-    unknownLog = Array.from({ length: kept }, (_, i) => mem[SSD1306_UNKNOWN_OFFSET + 1 + ((next - kept + i + SSD1306_UNKNOWN_MAX) % SSD1306_UNKNOWN_MAX)])
+    const next = mem[unknownOffset]
+    unknownLog = Array.from({ length: kept }, (_, i) => mem[unknownOffset + 1 + ((next - kept + i + SSD1306_UNKNOWN_MAX) % SSD1306_UNKNOWN_MAX)])
   }
   const u32 = (at: number): number => (s[at] | (s[at + 1] << 8) | (s[at + 2] << 16) | (s[at + 3] << 24)) >>> 0
   return {
@@ -78,34 +84,40 @@ export function decodeSsd1306State(mem: Uint8Array): Ssd1306State {
   }
 }
 
+export const decodeSsd1306State = (mem: Uint8Array): Ssd1306State => decodeOledState(mem, SSD1306_GEOMETRY)
+
 /**
- * What the panel shows: SSD1306_WIDTH x SSD1306_HEIGHT values, 1 = lit, row by row from the top left corner of
- * a module mounted the usual way (the one that needs "segment re-map" and "COM scan decrement" to be upright).
+ * What the panel shows: width x height values, 1 = lit, row by row from the top left corner of a module mounted
+ * the usual way (the one that needs "segment re-map" and "COM scan decrement" to be upright).
  *
  * The display RAM is stored by segment, so segment re-map is already applied by the bridge when data is written,
  * exactly like in the real controller; start line, display offset, COM scan direction, multiplex ratio, inversion
  * and "entire display on" apply to what is already stored. A sleeping display (display off) shows nothing.
- * Scrolling is not simulated.
+ * Scrolling is not simulated. Of a display RAM wider than the panel (SH1106) only the connected columns show.
  */
-export function renderSsd1306(mem: Uint8Array, state: Ssd1306State = decodeSsd1306State(mem)): Uint8Array {
-  const out = new Uint8Array(SSD1306_WIDTH * SSD1306_HEIGHT)
+export function renderOled(mem: Uint8Array, geometry: OledGeometry, state: Ssd1306State = decodeOledState(mem, geometry)): Uint8Array {
+  const { width, height, ramColumns, columnOffset } = geometry
+  const lines = geometry.pages * 8
+  const out = new Uint8Array(width * height)
   if (!state.displayOn) return out
   const mux = state.multiplex + 1
-  for (let y = 0; y < SSD1306_HEIGHT; y++) {
+  for (let y = 0; y < height; y++) {
     // COM0 is at the bottom of the glass; lines above the multiplex ratio are not driven.
-    const com = SSD1306_HEIGHT - 1 - y
+    const com = height - 1 - y
     if (com >= mux) continue
     const row = state.comScanDec ? mux - 1 - com : com
-    const ramRow = (row + state.offset + state.startLine) & 63
+    const ramRow = (row + state.offset + state.startLine) & (lines - 1)
     const page = ramRow >> 3
     const bit = 1 << (ramRow & 7)
-    for (let x = 0; x < SSD1306_WIDTH; x++) {
+    for (let x = 0; x < width; x++) {
       // Segment 0 is at the right edge.
-      const lit = state.entireOn || (mem[page * 128 + (127 - x)] & bit) !== 0
-      out[y * SSD1306_WIDTH + x] = lit !== state.invert ? 1 : 0
+      const lit = state.entireOn || (mem[page * ramColumns + columnOffset + (width - 1 - x)] & bit) !== 0
+      out[y * width + x] = lit !== state.invert ? 1 : 0
     }
   }
   return out
 }
+
+export const renderSsd1306 = (mem: Uint8Array, state: Ssd1306State = decodeSsd1306State(mem)): Uint8Array => renderOled(mem, SSD1306_GEOMETRY, state)
 
 export const ADDRESSING_MODES = ['horizontal', 'vertical', 'page']

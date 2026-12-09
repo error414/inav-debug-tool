@@ -10,8 +10,8 @@ import {
   I2C_DEVICE_TYPES,
   idleI2cStatus,
   newI2cDevice,
+  oledRamSize,
   PCF8574_INPUTS,
-  SSD1306_RAM_SIZE,
   validateDevices,
   validFaultRate,
   type I2cDeviceConfig,
@@ -24,7 +24,7 @@ import {
 } from '@shared/i2cDevices'
 import { pressureAltitudeM } from '@shared/bmp280'
 import { airspeedMs } from '@shared/ms4525'
-import { decodeSsd1306State } from '@shared/ssd1306'
+import { decodeOledState } from '@shared/ssd1306'
 import type { PortInfo } from '@shared/types'
 import { LeaveDialog } from '../components/LeaveDialog'
 import { Button, cx, FilterChip, Icon, IconButton, Menu, Segmented, SelectField, Snackbar, Switch, Tabs, TextField, type MenuProps } from '../components/ui'
@@ -40,12 +40,16 @@ interface LinkSettings {
   host: string
   port: string
   trace: boolean
+  /** The bridge answers nothing and only watches the real devices on the bus. */
+  listenOnly?: boolean
 }
 
-const defaultLink: LinkSettings = { kind: 'serial', serialPath: '', baudRate: String(BRIDGE_DEFAULT_BAUD), host: '127.0.0.1', port: '5770', trace: false }
+const defaultLink: LinkSettings = { kind: 'serial', serialPath: '', baudRate: String(BRIDGE_DEFAULT_BAUD), host: '127.0.0.1', port: '5770', trace: false, listenOnly: false }
 
 const BAUD_RATES = ['115200', '230400', '460800', '921600', '1000000', '1500000', '2000000', '3000000']
-const TRACE_KEEP = 400
+// More is kept than shown, so that a quiet device still has lines left when the log is narrowed to it.
+const TRACE_KEEP = 4000
+const TRACE_SHOWN = 400
 const TRACE_BYTES_SHOWN = 24
 const validPort = (text: string): boolean => /^\d+$/.test(text) && Number(text) > 0 && Number(text) < 65536
 const cleanError = (e: unknown): string => (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
@@ -53,10 +57,10 @@ const cleanError = (e: unknown): string => (e instanceof Error ? e.message : Str
 function toSimSettings(s: LinkSettings): I2cSimSettings | string {
   if (s.kind === 'serial') {
     if (!s.serialPath) return 'Select the serial port of the ESP32 bridge'
-    return { link: { kind: 'serial', path: s.serialPath, baudRate: Number(s.baudRate) || BRIDGE_DEFAULT_BAUD }, trace: s.trace }
+    return { link: { kind: 'serial', path: s.serialPath, baudRate: Number(s.baudRate) || BRIDGE_DEFAULT_BAUD }, trace: s.trace, listenOnly: !!s.listenOnly }
   }
   if (!s.host.trim() || !validPort(s.port)) return 'Enter the host and port of the bridge simulator'
-  return { link: { kind: 'tcp', host: s.host.trim(), port: Number(s.port) }, trace: s.trace }
+  return { link: { kind: 'tcp', host: s.host.trim(), port: Number(s.port) }, trace: s.trace, listenOnly: !!s.listenOnly }
 }
 
 interface TimingFieldDef {
@@ -184,7 +188,8 @@ function FaultEditor({ device, dropped, onChange }: { device: I2cDeviceConfig; d
   )
 }
 
-function TraceLine({ record, first }: { record: I2cTraceRecord; first: number }): ReactNode {
+/** `markForeign`: point out the lines another device answered, where the bridge answers for its own as well. */
+function TraceLine({ record, first, markForeign }: { record: I2cTraceRecord; first: number; markForeign: boolean }): ReactNode {
   const shown = record.bytes.slice(0, TRACE_BYTES_SHOWN)
   const more = record.bytes.length - shown.length
   return (
@@ -202,6 +207,8 @@ function TraceLine({ record, first }: { record: I2cTraceRecord; first: number })
             {record.acked && record.bytes.length === 0 && <span className="muted">no data</span>}
           </>
         )}
+        {!record.read && record.acked && record.lastNacked && <span className="error-text"> · last byte refused</span>}
+        {markForeign && record.foreign && <span className="muted"> · other device</span>}
         {record.end === 'restart' && <span className="muted"> · Sr</span>}
         {record.end === 'timeout' && <span className="error-text"> · bus stalled</span>}
       </span>
@@ -224,6 +231,10 @@ function conditionsNote(device: I2cDeviceConfig, live: boolean): string | undefi
     const speed = airspeedMs(p.pressurePa ?? 0)
     return `Indicated airspeed ${speed.toFixed(1)} m/s (${(speed * 3.6).toFixed(0)} km/h). Flight controllers take the pressure at start-up as zero, so start at 0 Pa and raise it afterwards.`
   }
+  if (device.type === 'vl53l0x') {
+    const cm = Math.floor(Math.round(p.distanceMm ?? 0) / 10)
+    return `INAV works in whole centimetres and takes 250 cm and more as out of range: this distance is ${cm < 250 ? `${cm} cm` : 'out of range'} for it.`
+  }
   return undefined
 }
 
@@ -239,6 +250,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
   const [link, setLink] = usePersistentState('i2c.link', defaultLink)
   const [devices, setDevices] = usePersistentState<I2cDeviceConfig[]>('i2c.devices', [])
   const [look, setLook] = usePersistentState<{ colour: OledColour; grid: boolean }>('i2c.look', { colour: 'white', grid: true })
+  const [traceAll, setTraceAll] = usePersistentState('i2c.traceAll', false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [status, setStatus] = useState<I2cSimStatus>(idleI2cStatus)
   const [memory, setMemory] = useState<Record<string, I2cMemorySnapshot>>({})
@@ -304,7 +316,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
 
   useEffect(() => {
     if (tab === 'bus') traceEnd.current?.scrollIntoView({ block: 'end' })
-  }, [trace, tab])
+  }, [trace, tab, traceAll, selectedId])
 
   const updateDevice = (next: I2cDeviceConfig): void => setDevices(devices.map((d) => (d.id === next.id ? next : d)))
 
@@ -346,8 +358,19 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
     void window.mspDebug.i2cSetTrace(on)
   }
 
-  const clearDisplayRam = async (id: string): Promise<void> => {
-    const res = await window.mspDebug.i2cWriteMemory(id, 0, new Uint8Array(SSD1306_RAM_SIZE))
+  const setListenOnly = (on: boolean): void => {
+    // Listening is for reading the log, so recording goes on with it.
+    setLink({ ...link, listenOnly: on, trace: on || link.trace })
+    if (on && !link.trace) void window.mspDebug.i2cSetTrace(true)
+    void window.mspDebug.i2cSetListenOnly(on).then((s) => {
+      setStatus(s)
+      // A bridge that cannot do it keeps answering: do not show it as listening.
+      if (on && s.ready && s.bus && !s.bus.listenOnly) setLink({ ...link, listenOnly: false, trace: true })
+    })
+  }
+
+  const clearDisplayRam = async (id: string, size: number): Promise<void> => {
+    const res = await window.mspDebug.i2cWriteMemory(id, 0, new Uint8Array(size))
     if (!res.ok) notify(`Could not write the display RAM: ${res.error ?? 'unknown error'}`)
   }
 
@@ -364,12 +387,17 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
 
   const bridge = status.bridge
   const linkDot = status.ready ? 'ok' : status.link === 'off' ? '' : 'warn'
-  const linkText = status.ready ? 'ready' : status.link === 'off' ? 'offline' : status.link === 'open' ? 'looking for the bridge' : status.link
+  const listening = running ? (status.bus?.listenOnly ?? !!link.listenOnly) : !!link.listenOnly
+  const linkText = status.ready ? (status.bus?.listenOnly ? 'listening only' : 'ready') : status.link === 'off' ? 'offline' : status.link === 'open' ? 'looking for the bridge' : status.link
   const selectedStatus = selected ? status.devices.find((d) => d.id === selected.id) : undefined
   const selectedMemory = selected ? (memory[selected.id]?.data ?? null) : null
-  const ssdState = useMemo(() => (selected?.type === 'ssd1306' && selectedMemory ? decodeSsd1306State(selectedMemory) : null), [selected?.type, selectedMemory])
+  const oled = selectedType?.oled
+  const ssdState = useMemo(() => (oled && selectedMemory ? decodeOledState(selectedMemory, oled) : null), [oled, selectedMemory])
   const pcfState = useMemo(() => (selected?.type === 'pcf8574' && selectedMemory ? decodePcf8574(selectedMemory) : null), [selected?.type, selectedMemory])
-  const traceStart = trace[0]?.timeUs ?? 0
+  // The log follows the selected device unless all of the bus is asked for.
+  const traceAddress = traceAll || !selected ? null : selected.address
+  const shownTrace = useMemo(() => (traceAddress === null ? trace : trace.filter((r) => r.address === traceAddress)).slice(-TRACE_SHOWN), [trace, traceAddress])
+  const traceStart = shownTrace[0]?.timeUs ?? 0
 
   return (
     <div className="app">
@@ -390,7 +418,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
           </span>
         )}
         {status.bus && (
-          <span className="chip static mono" title="START conditions seen on the bus · addresses no simulated device answered · transactions abandoned because the bus stalled">
+          <span className="chip static mono" title="START conditions seen on the bus · addresses nobody answered, neither the bridge nor another device · transactions abandoned because the bus stalled">
             {status.bus.starts} starts · {status.bus.addrNacks} unanswered{status.bus.timeouts > 0 ? ` · ${status.bus.timeouts} stalled` : ''}
           </span>
         )}
@@ -436,8 +464,18 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
               </>
             )}
           </div>
+          <div className="group">
+            <Switch
+              checked={!!link.listenOnly}
+              onChange={setListenOnly}
+              label="Listen only"
+              title="The ESP32 answers for none of the devices and never touches the bus. Wire it in parallel to the real devices (SDA, SCL, GND) and the bus log shows what they and the flight controller say to each other. Needs bridge firmware 0.10. Before switching it off, unplug the real devices that share an address with a simulated one."
+            />
+          </div>
           <div className="group body-small muted" style={{ maxWidth: 420 }}>
-            App → USB → ESP32 → I2C → flight controller. The ESP32 answers on the bus by itself; the app describes the devices and mirrors their memory.
+            {listening
+              ? 'Flight controller ↔ real devices, with the ESP32 listening on the same wires. It answers nothing; what it hears is in the bus log.'
+              : 'App → USB → ESP32 → I2C → flight controller. The ESP32 answers on the bus by itself; the app describes the devices and mirrors their memory.'}
           </div>
         </div>
         {running ? (
@@ -513,7 +551,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                 <span className="title-medium grow">
                   {selectedType.name} <span className="muted mono">@ {hexAddress(selected.address)}</span>
                 </span>
-                {selected.type === 'ssd1306' && (
+                {oled && (
                   <>
                     <Segmented
                       dense
@@ -526,11 +564,11 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                       ]}
                     />
                     <FilterChip dense icon="grid_on" label="Pixel grid" selected={look.grid} onClick={() => setLook({ ...look, grid: !look.grid })} />
-                    <IconButton icon="ink_eraser" label="Clear the display RAM from the app (the flight controller does not notice)" size="sm" tone="warning" disabled={!selectedStatus} onClick={() => void clearDisplayRam(selected.id)} />
+                    <IconButton icon="ink_eraser" label="Clear the display RAM from the app (the flight controller does not notice)" size="sm" tone="warning" disabled={!selectedStatus} onClick={() => void clearDisplayRam(selected.id, oledRamSize(oled))} />
                   </>
                 )}
               </div>
-              {selected.type === 'ssd1306' && <Ssd1306Display memory={selectedMemory} colour={look.colour} grid={look.grid} />}
+              {oled && <Ssd1306Display memory={selectedMemory} geometry={oled} colour={look.colour} grid={look.grid} />}
               {selectedType.params && (
                 <DeviceConditions
                   key={selected.id}
@@ -614,10 +652,10 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
           )}
           {tab === 'state' && (
             <div className="panel-scroll">
-              {ssdState ? (
+              {ssdState && oled ? (
                 <div className="section">
                   <h3>Controller state</h3>
-                  <Ssd1306StateList state={ssdState} />
+                  <Ssd1306StateList state={ssdState} geometry={oled} />
                 </div>
               ) : pcfState ? (
                 <div className="section">
@@ -649,14 +687,25 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
               <div className="pane-head" style={{ paddingTop: 8 }}>
                 <Switch checked={link.trace} onChange={setTraceOn} label="Record transactions" title="The bridge reports every START, byte and STOP it sees, also for addresses it does not simulate. It never slows the bus down; when the UART cannot keep up, records are dropped." />
                 <span className="grow" />
+                {selected && (
+                  <FilterChip
+                    dense
+                    icon="filter_alt_off"
+                    label="Show all"
+                    selected={traceAll}
+                    onClick={() => setTraceAll(!traceAll)}
+                    title={traceAll ? `Showing every address on the bus. Switch off to see only ${hexAddress(selected.address)}.` : `Showing only the selected device, ${hexAddress(selected.address)}. Switch on to see every address on the bus.`}
+                  />
+                )}
                 {status.bus && status.bus.traceDropped > 0 && <span className="body-small error-text">{status.bus.traceDropped} entries dropped</span>}
                 <IconButton icon="delete_sweep" label="Clear the log" size="sm" disabled={trace.length === 0} onClick={() => setTrace([])} />
               </div>
               <div className="trace mono selectable">
-                {trace.map((r) => (
-                  <TraceLine key={r.id} record={r} first={traceStart} />
+                {shownTrace.map((r) => (
+                  <TraceLine key={r.id} record={r} first={traceStart} markForeign={!listening} />
                 ))}
                 {trace.length === 0 && <div className="body-medium muted trace-empty">{link.trace ? (running ? 'No transactions on the bus.' : 'Start the simulator to see the bus.') : 'Recording is off.'}</div>}
+                {trace.length > 0 && shownTrace.length === 0 && traceAddress !== null && <div className="body-medium muted trace-empty">No transactions for {hexAddress(traceAddress)}. Show all to see the rest of the bus.</div>}
                 <div ref={traceEnd} />
               </div>
             </>

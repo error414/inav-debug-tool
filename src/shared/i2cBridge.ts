@@ -15,6 +15,8 @@ export const Cmd = {
   RESET: 0x02,
   GET_STATS: 0x04,
   TRACE: 0x05,
+  /** Listen only (firmware 0.10): the bridge acknowledges nothing and only watches the bus. */
+  LISTEN: 0x06,
   DEV_ADD: 0x10,
   DEV_REMOVE: 0x11,
   DEV_SET_TIMING: 0x12,
@@ -22,6 +24,9 @@ export const Cmd = {
   DEV_READ_CLEAR: 0x14,
   DEV_MEASURE: 0x15,
   DEV_FAULT: 0x16,
+  DEV_WRITE_CLEAR: 0x17,
+  DEV_PAGING: 0x18,
+  DEV_REG_WIDTH: 0x19,
   MEM_WRITE: 0x20,
   MEM_READ: 0x21,
   EVT_TRACE: 0x70
@@ -52,7 +57,8 @@ const STATUS_TEXT: Record<number, string> = {
 export const statusText = (status: number): string => STATUS_TEXT[status] ?? `status ${status}`
 
 /** SAMPLE (firmware 0.4): a sensor without registers, every read returns its latest sample. */
-export const I2cKind = { REGMAP: 0, SSD1306: 1, PCF8574: 2, SAMPLE: 3 } as const
+/** SH1106 and SH1107: bridge firmware 0.11. */
+export const I2cKind = { REGMAP: 0, SSD1306: 1, PCF8574: 2, SAMPLE: 3, SH1106: 4, SH1107: 5 } as const
 /** Faults a device shows on purpose (firmware 0.5). NO_ANSWER: the address is not acknowledged. */
 export const I2cFault = { NO_ANSWER: 0 } as const
 export const MAX_FAULT_OF = 0xffff
@@ -120,6 +126,8 @@ export interface BridgeStats {
   traceDropped: number
   uptimeMs: number
   traceOn: boolean
+  /** The bridge acknowledges nothing, its devices included, and only watches the bus. Always false before firmware 0.10. */
+  listenOnly: boolean
   devices: BridgeDeviceStats[]
 }
 
@@ -259,6 +267,45 @@ export function encodeReadClear(address: number, rules: ReadClearRule[]): Uint8A
   return out
 }
 
+/** A write of the master that leaves (register & mask) != 0 clears the bits `targetMask` of register `target`. Firmware 0.7. */
+export interface WriteClearRule {
+  register: number
+  mask: number
+  target: number
+  targetMask: number
+}
+
+export const MAX_WRITE_CLEAR_RULES = 4
+
+export function encodeWriteClear(address: number, rules: WriteClearRule[]): Uint8Array {
+  const out = new Uint8Array(1 + 6 * rules.length)
+  const v = new DataView(out.buffer)
+  out[0] = address
+  rules.forEach((r, i) => {
+    v.setUint16(1 + 6 * i, r.register, true)
+    out[3 + 6 * i] = r.mask
+    v.setUint16(4 + 6 * i, r.target, true)
+    out[6 + 6 * i] = r.targetMask
+  })
+  return out
+}
+
+/**
+ * Register pages (firmware 0.7): the value of `pageRegister` selects which 256 registers the register address
+ * means; register r of page n is memory n * 256 + r, the page register is the same on every page. Null: no pages.
+ */
+export function encodePaging(address: number, pageRegister: number | null): Uint8Array {
+  return pageRegister === null ? Uint8Array.of(address) : Uint8Array.of(address, pageRegister)
+}
+
+/**
+ * Registers of more than one byte behind a one-byte register address (firmware 0.9): register r is memory
+ * r * width onwards; the bytes of one transfer go round inside that register.
+ */
+export function encodeRegWidth(address: number, width: number): Uint8Array {
+  return Uint8Array.of(address, width)
+}
+
 /**
  * A measurement the bridge carries out on its own (firmware 0.3). It starts when a write of the master leaves
  * (register & mask) == value in `trigger` and takes `delayUs`. Then, in one piece: `copy.length` bytes go from
@@ -272,11 +319,18 @@ export interface MeasureRule {
   set: { register: number; mask: number }
   setIf?: { register: number; mask: number }
   copy?: { to: number; from: number; length: number }
+  /**
+   * The `clear` bits are cleared by the write that starts the measurement, not at its end: a start bit that only
+   * confirms the command. Such a measurement cannot be called off. Firmware 0.8.
+   */
+  clearAtStart?: boolean
 }
 
 export function encodeMeasure(address: number, m: MeasureRule | null): Uint8Array {
   if (!m) return Uint8Array.of(address)
-  const out = new Uint8Array(23)
+  // The flags byte is only sent when it says something, so older firmware still takes everything else.
+  const out = new Uint8Array(m.clearAtStart ? 24 : 23)
+  if (m.clearAtStart) out[23] = 0x01
   const v = new DataView(out.buffer)
   out[0] = address
   v.setUint16(1, m.trigger.register, true)
@@ -381,7 +435,8 @@ export function decodeStats(data: Uint8Array): BridgeStats {
     timeouts: v.getUint32(8, true),
     traceDropped: v.getUint32(12, true),
     uptimeMs: v.getUint32(16, true),
-    traceOn: data[20] !== 0,
+    traceOn: (data[20] & 1) !== 0,
+    listenOnly: (data[20] & 2) !== 0,
     devices
   }
 }
@@ -397,10 +452,18 @@ export interface I2cTraceRecord {
   timeUs: number
   address: number
   read: boolean
-  /** Whether a simulated device acknowledged the address. */
+  /** Whether anybody acknowledged the address: a simulated device, or another device on the bus. */
   acked: boolean
+  /**
+   * It was another device on the bus that acknowledged, not the bridge: the bytes are what the master and that
+   * device said to each other, the bridge only watched (firmware 0.10).
+   */
+  foreign: boolean
   bytes: number[]
-  /** For reads: the master did not acknowledge the last byte (the normal end of a read). */
+  /**
+   * The last byte was not acknowledged. In a read that is the master ending it, the normal way. In a write it is
+   * the device refusing the byte, which only a device the bridge does not simulate does.
+   */
   lastNacked: boolean
   end: 'stop' | 'restart' | 'timeout' | 'open'
 }
@@ -440,17 +503,18 @@ export class TraceDecoder {
       }
       const type = entry >>> 24
       const ack = ((entry >>> 16) & 1) === 1
+      const other = ((entry >>> 16) & 2) === 2
       const data = entry & 0xff
       if (type === TR_START) {
         if (this.current) {
           this.current.end = 'restart'
           done.push(this.current)
         }
-        this.current = { id: this.nextId++, timeUs: 0, address: data >> 1, read: (data & 1) === 1, acked: ack, bytes: [], lastNacked: false, end: 'open' }
+        this.current = { id: this.nextId++, timeUs: 0, address: data >> 1, read: (data & 1) === 1, acked: ack, foreign: ack && other, bytes: [], lastNacked: false, end: 'open' }
         this.expectTime = true
       } else if (type === TR_WRITE || type === TR_READ) {
         if (this.current && this.current.bytes.length < TRACE_MAX_BYTES) this.current.bytes.push(data)
-        if (this.current && type === TR_READ) this.current.lastNacked = !ack
+        if (this.current) this.current.lastNacked = !ack
       } else if (type === TR_STOP || type === TR_TIMEOUT) {
         if (this.current) {
           this.current.end = type === TR_STOP ? 'stop' : 'timeout'
