@@ -802,7 +802,7 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
 
   it('answers HELLO', async () => {
     const info = await client.hello(2000)
-    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.11' })
+    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.12' })
     expect(info.kinds).toBeGreaterThan(I2cKind.SH1107)
   })
 

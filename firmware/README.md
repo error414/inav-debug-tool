@@ -138,10 +138,18 @@ that probability, not every n-th time. `0` out of anything switches it off, `of`
 The logic is tested on the PC (`hosttest`) at 100, 400 and 800 kHz with a simulated master, including clock
 stretching, busy times, faults, measurements, read-to-clear, write-to-clear, register pages and wide registers, listening to another device on the bus, recovery from an abandoned transaction and the atomicity of
 both directions. The firmware
-builds for the ESP32 and the whole engine is linked into RAM. **It has not been run on real hardware yet**: the
-reaction time of the polling loop (expected around 0.1-0.2 µs per sample at 240 MHz) and with it the highest bus
-speed still have to be measured with a logic analyser. 100 and 400 kHz should have a comfortable margin; treat
-800 kHz as an experiment.
+builds for the ESP32 and the whole engine is linked into RAM.
+
+On real hardware it has run against one master so far, INAV 10 on a MATEKH743 ranging with a simulated VL53L0X.
+That showed what the simulated bus cannot: time. Up to firmware 0.11 the bridge worked out what a received byte
+meant (memory, measurement, trace) before it acknowledged it, and now and then that took longer than the low time
+of the clock. The flight controller counted about 40 I2C errors in 30 s, most of them at the write that starts a
+ranging, and reported the sensor as failed for a moment each time. Since firmware 0.12 the acknowledge comes first
+and the work is done under the ninth clock (`ackBegin` / `ackEnd` in `src/engine.cpp`); the same setup then ran
+without a single error. A byte the bridge sends is likewise put on the line before the byte before it is traced.
+
+**Still not measured**: the reaction time of the polling loop (expected around 0.1-0.2 µs per sample at 240 MHz)
+and with it the highest bus speed, for which a logic analyser is needed. Treat 800 kHz as an experiment.
 
 ## UART protocol
 

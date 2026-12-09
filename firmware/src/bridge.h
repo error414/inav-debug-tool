@@ -9,7 +9,7 @@ namespace bridge {
 
 constexpr uint8_t PROTOCOL_VERSION = 1;
 constexpr uint8_t FW_MAJOR = 0;
-constexpr uint8_t FW_MINOR = 11;
+constexpr uint8_t FW_MINOR = 12;
 
 constexpr uint8_t SYNC1 = 0xA5;
 constexpr uint8_t SYNC2 = 0x5A;

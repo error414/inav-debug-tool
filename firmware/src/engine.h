@@ -87,8 +87,9 @@ class Engine {
   void serviceOp();
   Ev recvByte(uint8_t& out);
   Ev recvAck(bool& acked);
-  Ev sendByte(uint8_t v, uint32_t stretch, uint32_t sdaDelay, bool& acked);
-  Ev ack(uint32_t stretch, uint32_t sdaDelay);
+  Ev sendByte(uint8_t v, uint32_t stretch, uint32_t sdaDelay, bool& acked, uint32_t pendingTrace);
+  void ackBegin(uint32_t stretch, uint32_t sdaDelay);
+  Ev ackEnd(uint32_t stretch);
   Ev waitStartStop();
   uint64_t time64();
   void trace(uint32_t entry);

@@ -125,11 +125,23 @@ ENGINE_INLINE Engine::Ev Engine::recvAck(bool& acked) {
   return EV_BYTE;
 }
 
-/** Acknowledges a byte. Entered with SCL low after the 8th clock; returns after the falling edge of the 9th. */
-ENGINE_INLINE Engine::Ev Engine::ack(uint32_t stretch, uint32_t sdaDelay) {
+/**
+ * Acknowledges a byte, first half: pulls SDA low. Entered with SCL low after the 8th clock.
+ *
+ * The master raises the clock again after its low time (1.3 us at 400 kHz, half of that at 800 kHz) and samples
+ * the acknowledge then, so this must be the first thing done with a received byte. Whatever the byte means for the
+ * device (memory, measurements, the trace) is worked out between the two halves, under the ninth clock. Measured
+ * with an STM32H7 master: with that work in front of the acknowledge, one write in sixty that started a
+ * measurement was acknowledged too late, and the master counted a bus error.
+ */
+ENGINE_INLINE void Engine::ackBegin(uint32_t stretch, uint32_t sdaDelay) {
   if (stretch) hal::sclLow();
   spin(sdaDelay);
   hal::sdaLow();
+}
+
+/** Acknowledges a byte, second half: the clock stretch, then the ninth clock. Returns after its falling edge. */
+ENGINE_INLINE Engine::Ev Engine::ackEnd(uint32_t stretch) {
   if (stretch) {
     spin(stretch);
     hal::sclRelease();
@@ -145,8 +157,12 @@ ENGINE_INLINE Engine::Ev Engine::ack(uint32_t stretch, uint32_t sdaDelay) {
   return EV_BYTE;
 }
 
-/** Sends 8 bits and samples the master's ACK. Entered with SCL low; returns after the falling edge of the 9th clock. */
-ENGINE_INLINE Engine::Ev Engine::sendByte(uint8_t v, uint32_t stretch, uint32_t sdaDelay, bool& acked) {
+/**
+ * Sends 8 bits and samples the master's ACK. Entered with SCL low; returns after the falling edge of the 9th clock.
+ * `pendingTrace` (0 = none) is a trace entry written once the first bit is on the line: the master is about to
+ * raise the clock for that bit, so nothing may come before it.
+ */
+ENGINE_INLINE Engine::Ev Engine::sendByte(uint8_t v, uint32_t stretch, uint32_t sdaDelay, bool& acked, uint32_t pendingTrace) {
   uint32_t budget = hal::TIMEOUT_ITERS;
   if (stretch) hal::sclLow();
   for (int i = 7; i >= 0; i--) {
@@ -154,6 +170,7 @@ ENGINE_INLINE Engine::Ev Engine::sendByte(uint8_t v, uint32_t stretch, uint32_t 
     spin(sdaDelay);
     if (bit) hal::sdaRelease();
     else hal::sdaLow();
+    if (i == 7 && pendingTrace) trace(pendingTrace);
     if (stretch && i == 7) {
       spin(stretch);
       hal::sclRelease();
@@ -274,8 +291,9 @@ ENGINE_FN void Engine::transaction() {
     const uint64_t now = time64();
     const bool listen = listenOnly_.load(std::memory_order_relaxed);
     Device* d = listen ? nullptr : table_[ab >> 1];
-    // A measurement that ended while the bus was busy: the master must see its result from here on.
-    if (d && d->measPending && now >= d->measAt) measureEnd(d);
+    // A measurement that ended while the bus was busy: the master must see its result from here on. It is
+    // carried out below, once the acknowledge is on the line.
+    Device* const due = d && d->measPending && now >= d->measAt ? d : nullptr;
     if (d && (!d->online || now < d->onlineAt)) d = nullptr;
     if (d && d->busy) {
       if (now < d->busyUntil) {
@@ -298,6 +316,7 @@ ENGINE_FN void Engine::transaction() {
     }
     if (!d) {
       // Not ours: leave both lines alone and watch what the master and the rest of the bus say to each other.
+      if (due) measureEnd(due);
       bool acked = false;
       e = recvAck(acked);
       trace((uint32_t)TR_START << 24 | (acked ? (TR_FLAG_ACK | TR_FLAG_OTHER) << 16 : 0) | ab);
@@ -316,16 +335,21 @@ ENGINE_FN void Engine::transaction() {
       break;
     }
 
+    // The acknowledge first, the bookkeeping under the ninth clock: see ackBegin().
+    ackBegin(d->timing.addrStretch, d->timing.sdaDelay);
+    if (due) measureEnd(due);
     trace((uint32_t)TR_START << 24 | TR_FLAG_ACK << 16 | ab);
     trace((uint32_t)(now >> 8));
     dev = d;
     d->transactions = d->transactions + 1;
-    e = ack(d->timing.addrStretch, d->timing.sdaDelay);
+    e = ackEnd(d->timing.addrStretch);
     if (e != EV_BYTE) break;
 
     if (ab & 1) {
       modelReadBegin(d, now);
       uint32_t taken = 0;
+      // The trace entry of a byte is written when the next byte is on its way, or when it turns out to be the last.
+      uint32_t pending = 0;
       for (;;) {
         if (!dirty && modelReadTouchesMem(d)) {
           dirty = true;
@@ -333,12 +357,13 @@ ENGINE_FN void Engine::transaction() {
         }
         const uint8_t v = modelRead(d);
         bool acked = false;
-        e = sendByte(v, d->timing.readStretch, d->timing.sdaDelay, acked);
+        e = sendByte(v, d->timing.readStretch, d->timing.sdaDelay, acked, pending);
         if (e != EV_BYTE) break;
         d->bytesRead = d->bytesRead + 1;
         taken++;
-        trace((uint32_t)TR_READ << 24 | (acked ? TR_FLAG_ACK << 16 : 0) | v);
+        pending = (uint32_t)TR_READ << 24 | (acked ? TR_FLAG_ACK << 16 : 0) | v;
         if (!acked) {
+          trace(pending);
           e = waitStartStop();
           break;
         }
@@ -351,6 +376,7 @@ ENGINE_FN void Engine::transaction() {
         uint8_t b = 0;
         e = recvByte(b);
         if (e != EV_BYTE) break;
+        ackBegin(d->timing.writeStretch, d->timing.sdaDelay);
         if (modelWriteTouchesMem(d, idx)) {
           if (!dirty) {
             dirty = true;
@@ -361,7 +387,7 @@ ENGINE_FN void Engine::transaction() {
         if (modelWrite(d, idx++, b)) measureStart(d);
         d->bytesWritten = d->bytesWritten + 1;
         trace((uint32_t)TR_WRITE << 24 | TR_FLAG_ACK << 16 | b);
-        e = ack(d->timing.writeStretch, d->timing.sdaDelay);
+        e = ackEnd(d->timing.writeStretch);
         if (e != EV_BYTE) break;
       }
     }
