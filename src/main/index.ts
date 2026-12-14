@@ -3,6 +3,7 @@ import { join, basename } from 'node:path'
 import { promises as fs } from 'node:fs'
 import { SerialPort } from 'serialport'
 import type { AdsbSimSettings, AdsbVehicleConfig } from '@shared/adsb'
+import type { I2cHoldLines } from '@shared/i2cBridge'
 import type { I2cDeviceConfig, I2cSimSettings } from '@shared/i2cDevices'
 import { AdsbSimulator } from './adsbSim'
 import { Capture } from './capture'
@@ -37,10 +38,11 @@ const adsb = new AdsbSimulator((status) => win?.webContents.send('adsb:status', 
 const i2c = new I2cSimulator({
   status: (status) => win?.webContents.send('i2c:status', status),
   memory: (snapshot) => win?.webContents.send('i2c:memory', snapshot),
-  trace: (records) => win?.webContents.send('i2c:trace', records)
+  trace: (records) => win?.webContents.send('i2c:trace', records),
+  devices: (devices) => win?.webContents.send('i2c:devicesChanged', devices)
 })
 
-const mcp = new McpHost({ session, capture })
+const mcp = new McpHost({ session, capture, i2c })
 const mcpSettingsPath = (): string => join(app.getPath('userData'), 'mcp.json')
 
 async function applyMcp(settings: McpSettings, persist: boolean): Promise<ReturnType<McpHost['status']>> {
@@ -112,6 +114,17 @@ function registerIpc(): void {
   ipcMain.handle('i2c:devices', (_e, devices: I2cDeviceConfig[]) => i2c.setDevices(devices))
   ipcMain.handle('i2c:trace', (_e, on: boolean) => i2c.setTrace(on))
   ipcMain.handle('i2c:listen', (_e, on: boolean) => i2c.setListenOnly(on))
+  const attempt = async (run: () => Promise<unknown>): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      await run()
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+  ipcMain.handle('i2c:hold', (_e, lines: I2cHoldLines, durationUs: number) => attempt(() => i2c.holdLines(lines, durationUs)))
+  ipcMain.handle('i2c:release', () => attempt(() => i2c.releaseHold()))
+  ipcMain.handle('i2c:getDevices', () => i2c.devices())
   ipcMain.handle('i2c:write', async (_e, id: string, offset: number, data: Uint8Array) => {
     try {
       await i2c.writeMemory(id, offset, data)

@@ -4,6 +4,8 @@
 // Core 0 runs FreeRTOS as usual and talks to the PC over UART0 (the USB-serial converter of the dev board).
 #include <Arduino.h>
 #include "driver/gpio.h"
+#include "soc/gpio_reg.h"
+#include "soc/soc.h"
 #include "soc/timer_group_reg.h"
 #include "soc/timer_group_struct.h"
 #include "bridge.h"
@@ -15,9 +17,13 @@ static Engine engine;
 static void uartWrite(const uint8_t* data, size_t len) { Serial.write(data, len); }
 static uint32_t uartMillis() { return millis(); }
 static void uartRelax() { delayMicroseconds(50); }
+static uint8_t busLines() {
+  const uint32_t in = REG_READ(GPIO_IN_REG);
+  return (uint8_t)(((in >> BRIDGE_PIN_SDA) & 1) | (((in >> BRIDGE_PIN_SCL) & 1) << 1));
+}
 
 static void commTask(void*) {
-  static const Platform platform = {uartWrite, uartMillis, uartRelax, 1, 240, BRIDGE_PIN_SDA, BRIDGE_PIN_SCL, BRIDGE_BAUD};
+  static const Platform platform = {uartWrite, uartMillis, uartRelax, 1, 240, BRIDGE_PIN_SDA, BRIDGE_PIN_SCL, BRIDGE_BAUD, busLines};
   static Bridge link(engine, platform);
   static uint8_t buf[1024];
 

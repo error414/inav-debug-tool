@@ -1174,6 +1174,11 @@ body {
 .trace-line .trace-w { color: var(--md-sys-color-primary); }
 .trace-line .trace-r { color: var(--app-color-success); }
 .trace-line.nack { opacity: 0.6; }
+.trace-line.hold { grid-template-columns: 76px minmax(0, 1fr); }
+.trace-line .trace-hold { color: var(--md-sys-color-error); }
+.hold-title { margin: 16px 0 8px; }
+.hold-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hold-bar .hold-state { flex-basis: 100%; }
 .trace-empty { padding: 24px 0; text-align: center; font-family: var(--font); }
 
 .port-stage {

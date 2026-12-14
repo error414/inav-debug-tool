@@ -26,7 +26,11 @@ static int failures = 0, checks = 0;
 static Engine engine;
 static Bytes txLog;
 static void hostWrite(const uint8_t* d, size_t n) { txLog.insert(txLog.end(), d, d + n); }
-static const Platform platform = {hostWrite, millisNow, relax, 0, 0, 0, 0, 0};
+static uint8_t hostLines() {
+  const uint32_t l = bus.levels();
+  return (uint8_t)(((l & hal::SDA) ? 1 : 0) | ((l & hal::SCL) ? 2 : 0));
+}
+static const Platform platform = {hostWrite, millisNow, relax, 0, 0, 0, 0, 0, hostLines};
 static Bridge* link_;
 static uint8_t seqNo = 0;
 
@@ -349,6 +353,110 @@ static void testSensorRules() {
 }
 
 /** A sensor with register pages and an interrupt it takes back on command, set up the way the app sets up a VL53L0X. */
+/** A sensor that measures on its own for as long as it is in a continuous mode, set up the way the app sets up a QMC5883L. */
+static void testRepeatingMeasurement() {
+  SECTION("repeating measurement and data overrun");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x0D, KIND_REGMAP, 512) == ST_OK);
+  // Reading a data register (0x00-0x05) clears data ready (bit 0) and overrun (bit 2) of the status at 0x06.
+  CHECK(request(CMD_DEV_READ_CLEAR, {0x0D, 0x00, 0x00, 0x05, 0x00, 0x06, 0x00, 0x05}).status == ST_OK);
+  // While 0x09 & 0x03 == 1 there is a measurement every 20 ms: 9 bytes 0x100 -> 0x00 (data, the status without
+  // the two bits, temperature), then data ready is set, and overrun when the result before was not taken.
+  constexpr uint32_t PERIOD_US = 20000;
+  const uint64_t period = (uint64_t)PERIOD_US * hal::TICKS_PER_US;
+  Bytes ms = {0x0D};
+  put16(ms, 0x09);
+  ms.insert(ms.end(), {0x03, 0x01});
+  put32(ms, PERIOD_US);
+  put16(ms, 0x06);
+  ms.push_back(0x00);
+  put16(ms, 0x06);
+  ms.push_back(0x01);
+  put16(ms, 0x00);
+  ms.push_back(0x00);
+  put16(ms, 0x00);
+  put16(ms, 0x100);
+  ms.push_back(9);
+  ms.insert(ms.end(), {0x02, 0x04});
+  Bytes bad = ms;
+  bad[23] = 0x04;  // no such flag
+  CHECK(request(CMD_DEV_MEASURE, bad).status == ST_BAD_ARG);
+  bad[23] = 0x03;  // repeating, with a start bit that never goes away
+  CHECK(request(CMD_DEV_MEASURE, bad).status == ST_BAD_ARG);
+  bad = ms;
+  bad[5] = bad[6] = bad[7] = bad[8] = 0;  // repeating without a period
+  CHECK(request(CMD_DEV_MEASURE, bad).status == ST_BAD_ARG);
+  bad = ms;
+  bad.push_back(0);
+  CHECK(request(CMD_DEV_MEASURE, bad).status == ST_BAD_ARG);
+  CHECK(request(CMD_DEV_MEASURE, ms).status == ST_OK);
+  CHECK(memWrite(0x0D, 0x100, {1, 2, 3, 4, 5, 6, 0x02, 0x34, 0x12}) == ST_OK);
+
+  auto wait = [&](double periods) {
+    const uint64_t t0 = bus.ticks();
+    while (bus.ticks() - t0 < (uint64_t)(periods * period)) std::this_thread::yield();
+  };
+  auto status = [&] { return bus.read(0x0D, {0x06}, 1).data[0]; };
+  // The six data bytes and, in the same transaction, the status after them.
+  auto take = [&] {
+    sim::Transfer t;
+    t.segments = {{0x0D, false, {0x00}, 0}, {0x0D, true, {}, 6}, {0x0D, false, {0x06}, 0}, {0x0D, true, {}, 1}};
+    return bus.transfer(t);
+  };
+  // The first result is there one period after the write that started it; times are taken from bus events.
+  auto start = [&](uint8_t control) {
+    const sim::Result w = bus.write(0x0D, {0x09, control});
+    CHECK(w.ok);
+    for (;;) {
+      const sim::Result r = bus.read(0x0D, {0x06}, 1);
+      const bool ready = r.data[0] & 1;
+      if (r.endTick < w.startTick + period) CHECK(!ready);
+      if (r.startTick > w.endTick + period) CHECK(ready);
+      if (ready) return us(r.startTick - w.endTick);
+    }
+  };
+
+  // Stand-by: nothing happens on its own.
+  wait(2.5);
+  CHECK(memRead(0x0D, 0, 9).data == Bytes({0, 0, 0, 0, 0, 0, 0, 0, 0}));
+  std::printf("  first data ready seen %.0f us after the mode write (period %u us)\n", start(0x01), PERIOD_US);
+  // Taking the data clears data ready; the flag the result brought along (bit 1) stays. A measurement that ends
+  // between the two reads of this transaction shows as data ready again, never as an overrun.
+  sim::Result r = take();
+  CHECK(r.ok && Bytes(r.data.begin(), r.data.begin() + 6) == Bytes({1, 2, 3, 4, 5, 6}));
+  CHECK(r.data[6] == 0x02 || r.data[6] == 0x03);
+  // It goes on by itself, and the PC sees whole generations of the memory.
+  wait(1.5);
+  CHECK(status() & 0x01);
+  const Mem m = memRead(0x0D, 0, 9);
+  CHECK(Bytes(m.data.begin() + 7, m.data.end()) == Bytes({0x34, 0x12}) && !(m.seq & 1));
+  // Results nobody takes: overrun, until the data is read.
+  wait(2.5);
+  CHECK(status() == 0x07);
+  CHECK(status() == 0x07);  // reading the status alone clears nothing
+  r = take();
+  CHECK(r.data[6] == 0x02 || r.data[6] == 0x03);
+  // The flags of a result come with it: the next one has none.
+  CHECK(memWrite(0x0D, 0x100, {9, 8, 7, 6, 5, 4, 0x00, 0x34, 0x12}) == ST_OK);
+  wait(2.5);
+  CHECK(status() == 0x05);
+  CHECK(memRead(0x0D, 0, 6).data == Bytes({9, 8, 7, 6, 5, 4}));
+
+  // Back to stand-by: the measurement in progress is dropped, the registers keep the last result.
+  CHECK(bus.write(0x0D, {0x09, 0x00}).ok);
+  r = take();
+  CHECK(Bytes(r.data.begin(), r.data.begin() + 6) == Bytes({9, 8, 7, 6, 5, 4}) && r.data[6] == 0x00);
+  CHECK(memWrite(0x0D, 0x100, {1, 1, 1, 1, 1, 1, 0x00, 0, 0}) == ST_OK);
+  wait(3);
+  CHECK(memRead(0x0D, 0, 7).data == Bytes({9, 8, 7, 6, 5, 4, 0x00}));
+  // The other bits of the control register do not matter, and a second mode write only moves the rhythm.
+  start(0x1D);
+  CHECK(bus.write(0x0D, {0x09, 0x1D}).ok);
+  wait(2.5);
+  CHECK(status() == 0x05);
+  CHECK(request(CMD_DEV_REMOVE, {0x0D}).status == ST_OK);
+}
+
 static void testPagesAndWriteClear() {
   SECTION("register pages and write-to-clear rules");
   CHECK(request(CMD_RESET).status == ST_OK);
@@ -460,7 +568,7 @@ static void testPagesAndWriteClear() {
   // A start bit that only says "taken": it reads 0 right after the write, the result comes when the time is up.
   // Starting again while the measurement runs does not stop it from ending.
   Bytes early = ms;
-  early.push_back(0x02);
+  early.push_back(0x04);
   CHECK(request(CMD_DEV_MEASURE, early).status == ST_BAD_ARG);  // unknown flag
   early.back() = 0x01;
   CHECK(request(CMD_DEV_MEASURE, early).status == ST_OK);
@@ -1005,6 +1113,204 @@ static void testRecovery() {
  * The point of the whole design: neither side ever sees half of the other side's write.
  * 32 registers always hold 32 copies of the same value; both sides rewrite them and both sides check.
  */
+struct Hold {
+  uint8_t status = 0xFF, state = 0xFF, lines = 0, levels = 0;
+  uint32_t holds = 0, timeUs = 0, sclPulses = 0, sdaFalls = 0;
+};
+static Hold holdCmd(const Bytes& payload = {}) {
+  const Reply r = request(CMD_HOLD, payload);
+  Hold h;
+  h.status = r.status;
+  if (r.data.size() == 19) {
+    h.state = r.data[0];
+    h.lines = r.data[1];
+    h.levels = r.data[2];
+    h.holds = get32(r.data, 3);
+    h.timeUs = get32(r.data, 7);
+    h.sclPulses = get32(r.data, 11);
+    h.sdaFalls = get32(r.data, 15);
+  }
+  return h;
+}
+static Bytes holdArgs(uint8_t lines, uint32_t us, int addr = -1) {
+  Bytes p = {lines};
+  put32(p, us);
+  if (addr >= 0) p.push_back((uint8_t)addr);
+  return p;
+}
+/** Lets simulated time pass. */
+static void simWait(uint32_t usec) {
+  const uint64_t t0 = bus.ticks();
+  while (us(bus.ticks() - t0) < usec) std::this_thread::yield();
+}
+static bool holdBecomes(uint8_t state) {
+  for (uint32_t t0 = millisNow(); millisNow() - t0 < 5000;) {
+    if (holdCmd().state == state) return true;
+    std::this_thread::yield();
+  }
+  return false;
+}
+static std::vector<uint32_t> drainTrace() {
+  std::vector<uint32_t> e;
+  for (;;) {
+    txLog.clear();
+    link_->poll();
+    const auto frames = parseFrames(txLog);
+    if (frames.empty()) return e;
+    for (const Frame& f : frames)
+      for (size_t i = 4; i + 4 <= f.payload.size(); i += 4) e.push_back(get32(f.payload, i));
+  }
+}
+
+static void testHold() {
+  SECTION("line hold");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x50, KIND_REGMAP, 16) == ST_OK);
+  CHECK(memWrite(0x50, 0, {0x00, 0xC3}) == ST_OK);
+  const auto transactions = [] { return get32(request(CMD_GET_STATS).data, 22 + 6); };
+  const auto starts = [] { return get32(request(CMD_GET_STATS).data, 0); };
+
+  Hold h = holdCmd();
+  CHECK(h.status == ST_OK && h.state == HOLD_IDLE && h.levels == 3);
+  const uint32_t holds0 = h.holds;
+  CHECK(holdCmd({1}).status == ST_BAD_ARG);
+  CHECK(holdCmd(holdArgs(0, 5000)).status == ST_BAD_ARG);
+  CHECK(holdCmd(holdArgs(4, 5000)).status == ST_BAD_ARG);
+  CHECK(holdCmd(holdArgs(HOLD_SDA, 999)).status == ST_BAD_ARG);
+  CHECK(holdCmd(holdArgs(HOLD_SDA, 10000001)).status == ST_BAD_ARG);
+  CHECK(holdCmd(holdArgs(HOLD_SDA, 5000, 0x51)).status == ST_NO_DEVICE);
+  CHECK(holdCmd({0}).status == ST_OK);  // nothing to release
+
+  // On an idle bus it begins at once and holds until it is released. The master sees the line and does not start.
+  h = holdCmd(holdArgs(HOLD_SDA, 0));
+  CHECK(h.status == ST_OK && h.state == HOLD_ACTIVE && h.lines == HOLD_SDA && h.levels == 2 && h.holds == holds0 + 1);
+  CHECK(holdCmd(holdArgs(HOLD_SCL, 5000)).status == ST_HOLD);
+  const uint32_t tr0 = transactions(), st0 = starts();
+  sim::Result r = bus.read(0x50, {0x01}, 1);
+  CHECK(!r.ok && r.busBusy);
+  // Longer than a stalled transaction is given: a hold is not one.
+  simWait(100000);
+  h = holdCmd();
+  CHECK(h.state == HOLD_ACTIVE && h.levels == 2 && h.timeUs >= 100000);
+  // The master clocks the bus by hand: 8 pulses and the clock of a START / STOP, all counted, none answered.
+  r = bus.unstick(8);
+  CHECK(!r.ok);
+  h = holdCmd();
+  CHECK(h.state == HOLD_ACTIVE && h.sclPulses == 9 && h.sdaFalls == 0);
+  // A master that talks regardless gets no acknowledge it could tell from the held line, and reaches no device.
+  sim::Transfer blind;
+  sim::Segment seg;
+  seg.addr = 0x50;
+  seg.write = {0x01, 0xAA};
+  blind.segments = {seg};
+  blind.ignoreBusy = true;
+  bus.transfer(blind);
+  h = holdCmd();
+  CHECK(h.sclPulses == 9 + 28);
+  CHECK(transactions() == tr0 && starts() == st0);
+  CHECK(memRead(0x50, 1, 1).data == Bytes({0xC3}));
+  // The devices stay reachable for the PC.
+  CHECK(memWrite(0x50, 2, {0x5A}) == ST_OK);
+  h = holdCmd({0});
+  CHECK(h.status == ST_OK && h.state == HOLD_IDLE && h.levels == 3 && h.holds == holds0 + 1);
+  // The first transaction after the release works.
+  r = bus.read(0x50, {0x01}, 2);
+  CHECK(r.ok && r.data == Bytes({0xC3, 0x5A}));
+  CHECK(transactions() == tr0 + 2);  // the register pointer, then the read
+
+  // A hold with an end of its own, on the clock this time; the trace has where it began and ended.
+  CHECK(request(CMD_TRACE, {1}).status == ST_OK);
+  h = holdCmd(holdArgs(HOLD_SCL, 2000));
+  CHECK(h.status == ST_OK && h.lines == HOLD_SCL);
+  CHECK(holdBecomes(HOLD_IDLE));
+  h = holdCmd();
+  CHECK(h.holds == holds0 + 2 && h.timeUs >= 1985 && h.timeUs < 2030 && h.levels == 3);
+  std::vector<uint32_t> e = drainTrace();
+  CHECK(e.size() == 4);
+  if (e.size() == 4) {
+    CHECK(e[0] == ((uint32_t)TR_HOLD << 24 | TR_FLAG_ACK << 16 | HOLD_SCL));
+    CHECK(e[2] == ((uint32_t)TR_HOLD << 24 | HOLD_SCL));
+    const double len = us((uint64_t)(e[3] - e[1]) << 8);
+    CHECK(len >= 1980 && len < 2030);
+  }
+  CHECK(bus.read(0x50, {0x01}, 1).ok);
+  drainTrace();
+
+  // Asked for in the middle of a transaction (the device stretches the clock for 2 s): it waits for the STOP,
+  // the transaction is not disturbed.
+  TimingUs slow;
+  slow.addrStretch = 2000000;
+  Bytes tp = {0x50};
+  putTiming(tp, slow);
+  CHECK(request(CMD_DEV_SET_TIMING, tp).status == ST_OK);
+  sim::Result during;
+  std::thread master([&] { during = bus.read(0x50, {0x01}, 1); });
+  while (bus.levels() & hal::SCL) std::this_thread::yield();
+  h = holdCmd(holdArgs(HOLD_SDA | HOLD_SCL, 0));
+  CHECK(h.status == ST_OK && h.state == HOLD_PENDING && h.holds == holds0 + 2);
+  master.join();
+  CHECK(during.ok && during.data == Bytes({0xC3}));
+  CHECK(holdBecomes(HOLD_ACTIVE));
+  h = holdCmd();
+  CHECK(h.lines == (HOLD_SDA | HOLD_SCL) && h.levels == 0 && h.holds == holds0 + 3);
+  // The timing of the device can be changed while the lines are held.
+  tp = {0x50};
+  putTiming(tp, {});
+  CHECK(request(CMD_DEV_SET_TIMING, tp).status == ST_OK);
+  CHECK(holdCmd({0}).state == HOLD_IDLE);
+  e = drainTrace();
+  size_t stop = 0, begin = 0;
+  for (size_t i = 0; i < e.size(); i++) {
+    if (e[i] == (uint32_t)TR_STOP << 24 && !stop) stop = i;
+    if (e[i] == ((uint32_t)TR_HOLD << 24 | TR_FLAG_ACK << 16 | HOLD_SDA | HOLD_SCL) && !begin) begin = i;
+  }
+  CHECK(stop > 0 && begin == stop + 1);
+  CHECK(request(CMD_TRACE, {0}).status == ST_OK);
+  CHECK(bus.read(0x50, {0x01}, 1).ok);
+
+  // Released while the master is in the middle of a byte it began against the held clock: the rest of that
+  // byte is not taken for a transaction, and the next real one works.
+  CHECK(holdCmd(holdArgs(HOLD_SCL, 0)).state == HOLD_ACTIVE);
+  const uint32_t tr1 = transactions(), st1 = starts();
+  std::thread stuck([&] { during = bus.transfer(blind); });
+  while (holdCmd().sdaFalls == 0) std::this_thread::yield();
+  CHECK(holdCmd({0}).state == HOLD_IDLE);
+  stuck.join();
+  CHECK(!during.ok);
+  CHECK(transactions() == tr1 && starts() == st1);
+  r = bus.read(0x50, {0x01}, 1);
+  CHECK(r.ok && r.data == Bytes({0xC3}));
+
+  // Armed on a device: it begins after the next transaction that device answered, not after any other.
+  h = holdCmd(holdArgs(HOLD_SDA, 1000, 0x50));
+  CHECK(h.status == ST_OK && h.state == HOLD_WAIT_DEVICE);
+  CHECK(!bus.write(0x22, {0x00}).ok);
+  simWait(500);
+  CHECK(holdCmd().state == HOLD_WAIT_DEVICE);
+  const uint32_t holds1 = holdCmd().holds;
+  CHECK(bus.read(0x50, {0x01}, 1).ok);
+  for (uint32_t t0 = millisNow(); holdCmd().holds == holds1 && millisNow() - t0 < 5000;) std::this_thread::yield();
+  CHECK(holdBecomes(HOLD_IDLE));
+  h = holdCmd();
+  CHECK(h.holds == holds1 + 1 && h.timeUs >= 985 && h.timeUs < 1030);
+  CHECK(bus.read(0x50, {0x01}, 1).ok);
+  // One that still waits can be taken back.
+  CHECK(holdCmd(holdArgs(HOLD_SDA, 1000, 0x50)).state == HOLD_WAIT_DEVICE);
+  CHECK(holdCmd({0}).state == HOLD_IDLE);
+  CHECK(bus.read(0x50, {0x01}, 1).ok);
+  simWait(200);
+  CHECK(holdCmd().holds == holds1 + 1);
+
+  // A listener never drives a line; RESET lets go.
+  CHECK(request(CMD_LISTEN, {1}).status == ST_OK);
+  CHECK(holdCmd(holdArgs(HOLD_SDA, 0)).status == ST_BAD_ARG);
+  CHECK(request(CMD_LISTEN, {0}).status == ST_OK);
+  CHECK(holdCmd(holdArgs(HOLD_SDA, 0)).state == HOLD_ACTIVE);
+  CHECK(request(CMD_RESET).status == ST_OK);
+  h = holdCmd();
+  CHECK(h.state == HOLD_IDLE && h.levels == 3);
+}
+
 static void testAtomicity(uint32_t hz) {
   std::printf("atomicity at %u kHz\n", hz / 1000);
   constexpr uint32_t N = 32;
@@ -1070,6 +1376,7 @@ int main() {
   testWideAddress();
   testWritePairs();
   testSensorRules();
+  testRepeatingMeasurement();
   testPagesAndWriteClear();
   testRegisterWidth();
   testTiming();
@@ -1081,6 +1388,7 @@ int main() {
   testTrace();
   testListen();
   testRecovery();
+  testHold();
   for (uint32_t hz : {100000u, 400000u, 800000u}) testAtomicity(hz);
 
   bus.stop();

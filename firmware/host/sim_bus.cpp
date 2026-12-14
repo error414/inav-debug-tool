@@ -63,6 +63,13 @@ Result SimBus::read(uint8_t addr, std::vector<uint8_t> prefix, uint32_t len, uin
   return transfer(t);
 }
 
+Result SimBus::unstick(uint32_t clocks, uint32_t hz) {
+  Transfer t;
+  t.hz = hz;
+  t.unstickClocks = clocks ? clocks : 1;
+  return transfer(t);
+}
+
 void SimBus::advance(uint32_t ticks) {
   for (uint32_t i = 0; i < ticks; i++) {
     tick_.store(tick_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -132,6 +139,34 @@ void SimBus::begin(std::shared_ptr<Job> job) {
   job->r.ok = true;
   job->r.attempts = 1;
   job->r.startTick = tick_.load();
+  if (job->t.unstickClocks) {
+    for (uint32_t i = 0; i < job->t.unstickClocks; i++) {
+      push(MOp::SET_SCL, 0);
+      push(MOp::WAIT, tLow_);
+      push(MOp::SET_SCL, 1);
+      push(MOp::WAIT, tHigh_);
+    }
+    push(MOp::SET_SDA, 0);
+    push(MOp::WAIT, tHigh_);
+    push(MOp::SET_SCL, 0);
+    push(MOp::WAIT, tLow_);
+    push(MOp::SET_SCL, 1);
+    push(MOp::WAIT, tHigh_);
+    push(MOp::SET_SDA, 1);
+    push(MOp::WAIT, tLow_ + tHigh_);
+    call([this] {
+      job_->r.ok = lines() == 3;
+      finish();
+    });
+    return;
+  }
+  if (!job->t.ignoreBusy && lines() != 3) {
+    job->r.ok = false;
+    job->r.busBusy = true;
+    push(MOp::WAIT, tLow_ + tHigh_);
+    call([this] { finish(); });
+    return;
+  }
   startCondition(false);
   call([this] { runSegment(0); });
 }
@@ -185,7 +220,8 @@ void SimBus::clockByte(uint8_t out, bool isRead, bool masterAck, std::function<v
       // The master walking away mid-transaction: both lines go idle without a STOP.
       if (job_->t.abortAfterClocks && ++clocks_ >= job_->t.abortAfterClocks) {
         ops_.clear();
-        masterSda_ = masterScl_ = true;
+        masterSda_ = true;
+        masterScl_ = true;
         job_->r.ok = false;
         push(MOp::WAIT, (tLow_ + tHigh_) * 4);
         call([this] { finish(); });

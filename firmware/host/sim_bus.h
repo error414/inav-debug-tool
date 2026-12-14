@@ -30,6 +30,9 @@ struct Result {
   uint64_t stretchTicks = 0;  // time the slave held SCL low after the master released it
   uint32_t attempts = 0;      // times the transfer was started (see Transfer::retryForTicks)
   uint64_t ackTick = 0;       // when the first address of the last attempt was acknowledged
+  // The bus was not free (a line was low) when the master wanted to start, so it did not: what the BUSY flag
+  // of an I2C peripheral does. Nothing was put on the bus.
+  bool busBusy = false;
 };
 
 /** A slave on the bus that is not the bridge: it acknowledges its address and answers on its own. */
@@ -51,6 +54,14 @@ struct Transfer {
    * The polling happens inside the simulation, so its timing does not depend on how the PC schedules threads.
    */
   uint64_t retryForTicks = 0;
+  /** The master starts even when a line is low. */
+  bool ignoreBusy = false;
+  /**
+   * > 0: no transfer; the master clocks the bus free by hand, the way a driver does when the bus is stuck:
+   * this many SCL pulses with SDA released, then SDA low, SCL low, SCL high, SDA high (a START and a STOP).
+   * It does not wait for a line somebody else holds. `ok` says whether both lines were high in the end.
+   */
+  uint32_t unstickClocks = 0;
 };
 
 class SimBus {
@@ -63,6 +74,11 @@ class SimBus {
   /** Addresses the device again and again until it acknowledges (or `timeoutUs` passes), then writes `bytes`. */
   Result writeWhenReady(uint8_t addr, std::vector<uint8_t> bytes, uint32_t timeoutUs, uint32_t hz = 400000);
 
+  /** The master clocks the bus free by hand, see Transfer::unstickClocks. */
+  Result unstick(uint32_t clocks = 8, uint32_t hz = 100000);
+  /** Levels of the lines right now, from any thread: bit 0 SCL, bit 1 SDA (as hal::SCL / hal::SDA). */
+  uint32_t levels() const { return lines(); }
+
   /** Puts a device that is not the bridge on the bus. Not while a transfer is running. */
   void setPeer(uint8_t addr, Peer peer);
   void removePeer(uint8_t addr);
@@ -73,7 +89,7 @@ class SimBus {
   // ---- HAL, engine thread only ----
   void advance(uint32_t ticks);
   uint32_t lines() const { return (masterScl_ && slaveScl_ ? 1u : 0u) | (masterSda_ && slaveSda_ ? 2u : 0u); }
-  bool slaveSda_ = true, slaveScl_ = true;
+  std::atomic<bool> slaveSda_{true}, slaveScl_{true};
   bool alive() const { return alive_.load(std::memory_order_relaxed); }
 
  private:
@@ -100,7 +116,7 @@ class SimBus {
 
   std::atomic<bool> alive_{true};
   std::atomic<uint64_t> tick_{0};
-  bool masterSda_ = true, masterScl_ = true;
+  std::atomic<bool> masterSda_{true}, masterScl_{true};
 
   std::deque<MOp> ops_;
   uint32_t wait_ = 0;

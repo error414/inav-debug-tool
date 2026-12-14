@@ -5,9 +5,12 @@
 // The pretend flight controller looks for an OLED display at 0x3C / 0x3D, initialises it and keeps drawing; like
 // INAV it takes the controller for an SH1106 by the status byte and then writes two columns further right;
 // it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28
-// and a VL53L0X at 0x29 when they are there, and reads the temperature of an LM75 at 0x48.
+// and a VL53L0X at 0x29 when they are there, reads the temperature of an LM75 at 0x48 and runs a QMC5883L at 0x0D
+// in continuous mode.
 // One device on the bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from,
 // so that there is something to listen to.
+// When a line of the bus is held low (the line hold of the bridge) it does what INAV does once its starts have been
+// refused for 10 ms: it clocks the bus by hand, 8 pulses and a STOP, and tries again.
 //   sim [--no-fc]
 #include <chrono>
 #include <cstdio>
@@ -61,11 +64,25 @@ static void setPixel(uint8_t* fb, int x, int y) {
 
 constexpr uint8_t REAL_EEPROM = 0x50;
 
+static uint8_t busLines() {
+  const uint32_t l = bus.levels();
+  return (uint8_t)(((l & hal::SDA) ? 1 : 0) | ((l & hal::SCL) ? 2 : 0));
+}
+
+/** False while somebody holds a line low; the bus has then been clocked by hand once more. */
+static bool busFree() {
+  if (bus.levels() == (hal::SCL | hal::SDA)) return true;
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  if (bus.levels() != (hal::SCL | hal::SDA)) bus.unstick(8);
+  return false;
+}
+
 /** What a flight controller does with an OLED: probe, initialise, redraw a few times a second. */
 static void flightController() {
   using namespace std::chrono_literals;
   uint32_t frame = 0;
   while (bus.alive()) {
+    if (!busFree()) continue;
     // The real EEPROM is read whether there is a display or not.
     bus.read(REAL_EEPROM, {0x00}, 4);
     uint8_t addr = 0;
@@ -83,6 +100,7 @@ static void flightController() {
       ok = ok && bus.write(addr, {0x80, c}).ok;
 
     while (ok && bus.alive()) {
+      if (!busFree()) continue;
       uint8_t fb[1024] = {};
       for (int x = 0; x < 128; x++) {
         setPixel(fb, x, 0);
@@ -157,6 +175,25 @@ static void flightController() {
       }
       // A temperature sensor, if there is one: the two bytes of its temperature register, as INAV reads an LM75.
       bus.read(0x48, {0x00}, 2);
+      // Another compass, if there is one, driven the way INAV drives a QMC5883L: soft reset, then continuous mode
+      // at 200 Hz in the 8 G range; from then on the status, and the data when it says they are new.
+      {
+        const sim::Result id = bus.read(0x0D, {0x0D}, 1);
+        if (id.ok && id.data[0] == 0xFF) {
+          const sim::Result mode = bus.read(0x0D, {0x09}, 1);
+          if (mode.ok && (mode.data[0] & 0x03) != 0x01) {
+            bus.write(0x0D, {0x0A, 0x80});
+            const sim::Result standby = bus.read(0x0D, {0x09}, 1);
+            if (standby.ok && standby.data[0] == 0x00) {
+              bus.write(0x0D, {0x0B, 0x01});
+              bus.write(0x0D, {0x09, 0x1D});
+            }
+          } else {
+            const sim::Result st = bus.read(0x0D, {0x06}, 1);
+            if (st.ok && (st.data[0] & 1)) bus.read(0x0D, {0x00}, 6);
+          }
+        }
+      }
       bus.read(REAL_EEPROM, {0x00}, 4);
       frame++;
       std::this_thread::sleep_for(100ms);
@@ -173,7 +210,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++)
     if (!std::strcmp(argv[i], "--no-fc")) withFc = false;
 
-  static const Platform platform = {stdoutWrite, host::millisNow, host::relax, 0, 0, 0, 0, 0};
+  static const Platform platform = {stdoutWrite, host::millisNow, host::relax, 0, 0, 0, 0, 0, busLines};
   static Bridge link(engine, platform);
 
   sim::Peer eeprom;

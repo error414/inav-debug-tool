@@ -17,6 +17,8 @@ export const Cmd = {
   TRACE: 0x05,
   /** Listen only (firmware 0.10): the bridge acknowledges nothing and only watches the bus. */
   LISTEN: 0x06,
+  /** Line hold (firmware 0.14): the bridge pulls SDA, SCL or both low between two transactions. */
+  HOLD: 0x07,
   DEV_ADD: 0x10,
   DEV_REMOVE: 0x11,
   DEV_SET_TIMING: 0x12,
@@ -41,7 +43,8 @@ export const Status = {
   NO_MEM: 5,
   BUSY: 6,
   NOT_MODIFIED: 7,
-  RANGE: 8
+  RANGE: 8,
+  HOLD: 9
 } as const
 
 const STATUS_TEXT: Record<number, string> = {
@@ -52,7 +55,8 @@ const STATUS_TEXT: Record<number, string> = {
   5: 'out of memory or device slots',
   6: 'the I2C bus did not go idle',
   7: 'not modified',
-  8: 'outside of the device memory'
+  8: 'outside of the device memory',
+  9: 'a bus line is already held, or a hold is waiting to begin'
 }
 export const statusText = (status: number): string => STATUS_TEXT[status] ?? `status ${status}`
 
@@ -129,6 +133,65 @@ export interface BridgeStats {
   /** The bridge acknowledges nothing, its devices included, and only watches the bus. Always false before firmware 0.10. */
   listenOnly: boolean
   devices: BridgeDeviceStats[]
+}
+
+/** Lines a hold pulls low. */
+export type I2cHoldLines = 'sda' | 'scl' | 'both'
+export const I2C_HOLD_LINES: I2cHoldLines[] = ['sda', 'scl', 'both']
+const HOLD_BITS: Record<I2cHoldLines, number> = { sda: 1, scl: 2, both: 3 }
+const holdLines = (bits: number): I2cHoldLines | null => (bits === 1 ? 'sda' : bits === 2 ? 'scl' : bits === 3 ? 'both' : null)
+/** Shortest hold with an end of its own; the longest is MAX_DELAY_US. */
+export const MIN_HOLD_US = 1000
+
+/** The line hold of the bridge (firmware 0.14): a bus line stuck low while no transaction is running. */
+export interface BridgeHold {
+  /**
+   * `waitingForBus`: asked for in the middle of a transaction, it begins after its STOP. `waitingForDevice`: it
+   * begins after the next transaction the chosen device answers.
+   */
+  state: 'idle' | 'waitingForBus' | 'waitingForDevice' | 'active'
+  /** Lines of the hold that waits, runs or ran last. Null before the first one. */
+  lines: I2cHoldLines | null
+  /** Levels of the bus right now. Null where the bridge cannot tell. */
+  sdaHigh: boolean | null
+  sclHigh: boolean | null
+  /** Holds that began since the bridge started. */
+  count: number
+  /** Of the running hold so far, or of the last one. */
+  durationUs: number
+  /**
+   * What the master did meanwhile: falling edges of SCL (clock pulses by hand, attempts to start) and of SDA.
+   * A line the bridge itself holds shows nothing, so the first stays 0 while SCL is held and the second while SDA is.
+   */
+  sclPulses: number
+  sdaFalls: number
+}
+
+/** `durationUs` 0: until released. `afterAddress`: begin after the next transaction that device answers. */
+export function encodeHold(lines: I2cHoldLines, durationUs: number, afterAddress?: number): Uint8Array {
+  const out = new Uint8Array(afterAddress === undefined ? 5 : 6)
+  out[0] = HOLD_BITS[lines]
+  new DataView(out.buffer).setUint32(1, Math.max(0, Math.min(MAX_DELAY_US, Math.round(durationUs))), true)
+  if (afterAddress !== undefined) out[5] = afterAddress
+  return out
+}
+
+export const HOLD_RELEASE = Uint8Array.of(0)
+
+export function decodeHold(data: Uint8Array): BridgeHold {
+  if (data.length < 19) throw new Error('HOLD response is too short')
+  const v = new DataView(data.buffer, data.byteOffset, data.byteLength)
+  const known = !(data[2] & 0x80)
+  return {
+    state: (['idle', 'waitingForBus', 'waitingForDevice', 'active', 'active'] as const)[data[0]] ?? 'idle',
+    lines: holdLines(data[1]),
+    sdaHigh: known ? (data[2] & 1) !== 0 : null,
+    sclHigh: known ? (data[2] & 2) !== 0 : null,
+    count: v.getUint32(3, true),
+    durationUs: v.getUint32(7, true),
+    sclPulses: v.getUint32(11, true),
+    sdaFalls: v.getUint32(15, true)
+  }
 }
 
 export interface BridgeFrame {
@@ -324,13 +387,27 @@ export interface MeasureRule {
    * confirms the command. Such a measurement cannot be called off. Firmware 0.8.
    */
   clearAtStart?: boolean
+  /**
+   * When a measurement ends the next one starts, for as long as the trigger value stays: a sensor in a continuous
+   * mode, with `delayUs` as its period. Not together with `clearAtStart`. Firmware 0.13.
+   */
+  repeat?: boolean
+  /**
+   * Bits of the `set` register that are set as well when the result before was not taken: the `set` bits were
+   * still set, or more than one measurement was due (data overrun). Decided before the copy, so the copy may
+   * run over the `set` register and bring flags of its own. Firmware 0.13.
+   */
+  overrunMask?: number
 }
 
 export function encodeMeasure(address: number, m: MeasureRule | null): Uint8Array {
   if (!m) return Uint8Array.of(address)
-  // The flags byte is only sent when it says something, so older firmware still takes everything else.
-  const out = new Uint8Array(m.clearAtStart ? 24 : 23)
-  if (m.clearAtStart) out[23] = 0x01
+  // The flags byte and the overrun mask are only sent when they say something, so older firmware still takes everything else.
+  const flags = (m.clearAtStart ? 0x01 : 0) | (m.repeat ? 0x02 : 0)
+  const overrun = (m.overrunMask ?? 0) & 0xff
+  const out = new Uint8Array(overrun ? 25 : flags ? 24 : 23)
+  if (flags || overrun) out[23] = flags
+  if (overrun) out[24] = overrun
   const v = new DataView(out.buffer)
   out[0] = address
   v.setUint16(1, m.trigger.register, true)
@@ -466,6 +543,11 @@ export interface I2cTraceRecord {
    */
   lastNacked: boolean
   end: 'stop' | 'restart' | 'timeout' | 'open'
+  /**
+   * Not a transaction: the bridge began or ended a line hold here (firmware 0.14). Address, bytes and the rest
+   * mean nothing in such a record. `durationUs` is there where the hold ends.
+   */
+  hold?: { lines: I2cHoldLines; begin: boolean; durationUs?: number }
 }
 
 const TR_START = 1
@@ -473,11 +555,15 @@ const TR_WRITE = 2
 const TR_READ = 3
 const TR_STOP = 4
 const TR_TIMEOUT = 5
+const TR_HOLD = 6
 const TRACE_MAX_BYTES = 2048
 
 /** Turns the trace entries of EVT_TRACE frames into records. Entries may be split over frames arbitrarily. */
 export class TraceDecoder {
   private current: I2cTraceRecord | null = null
+  /** A record that only waits for its time: the begin or the end of a line hold. */
+  private timed: I2cTraceRecord | null = null
+  private holdBeganUs: number | null = null
   private expectTime = false
   private nextId = 1
   /** High part of the time, which the bridge sends as a wrapping 32-bit count of 256-tick units. */
@@ -498,7 +584,18 @@ export class TraceDecoder {
         this.expectTime = false
         if (entry < this.lastRaw) this.timeHigh += 0x1_0000_0000
         this.lastRaw = entry
-        if (this.current) this.current.timeUs = ((this.timeHigh + entry) * 256) / this.ticksPerUs
+        const timeUs = ((this.timeHigh + entry) * 256) / this.ticksPerUs
+        const timed = this.timed
+        if (timed?.hold) {
+          this.timed = null
+          timed.timeUs = timeUs
+          if (timed.hold.begin) this.holdBeganUs = timeUs
+          else {
+            if (this.holdBeganUs !== null) timed.hold.durationUs = timeUs - this.holdBeganUs
+            this.holdBeganUs = null
+          }
+          done.push(timed)
+        } else if (this.current) this.current.timeUs = timeUs
         continue
       }
       const type = entry >>> 24
@@ -515,6 +612,15 @@ export class TraceDecoder {
       } else if (type === TR_WRITE || type === TR_READ) {
         if (this.current && this.current.bytes.length < TRACE_MAX_BYTES) this.current.bytes.push(data)
         if (this.current) this.current.lastNacked = !ack
+      } else if (type === TR_HOLD) {
+        // A hold begins and ends between transactions; one that is still open here lost its end in the trace.
+        if (this.current) done.push(this.current)
+        this.current = null
+        const lines = holdLines(data & 3)
+        if (lines) {
+          this.timed = { id: this.nextId++, timeUs: 0, address: 0, read: false, acked: false, foreign: false, bytes: [], lastNacked: false, end: 'stop', hold: { lines, begin: ack } }
+          this.expectTime = true
+        }
       } else if (type === TR_STOP || type === TR_TIMEOUT) {
         if (this.current) {
           this.current.end = type === TR_STOP ? 'stop' : 'timeout'
@@ -610,6 +716,11 @@ export class BridgeClient {
 
   async hello(timeoutMs = 400): Promise<BridgeInfo> {
     return decodeHello((await this.request(Cmd.HELLO, undefined, [], timeoutMs)).data)
+  }
+
+  /** State of the line hold. Firmware 0.14. */
+  async hold(): Promise<BridgeHold> {
+    return decodeHold((await this.request(Cmd.HOLD)).data)
   }
 
   async stats(): Promise<BridgeStats> {

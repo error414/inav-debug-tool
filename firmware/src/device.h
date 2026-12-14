@@ -151,12 +151,17 @@ constexpr uint32_t MAX_REG_WIDTH = 16;
  * If the trigger value is gone by then, nothing happens.
  * With `clearAtStart` (firmware 0.8) the clearMask bits are cleared by the write that starts the measurement instead:
  * a start bit that only tells the master the command was taken. Such a measurement cannot be called off.
+ * With `repeat` (firmware 0.13) the next measurement starts when one ends, `delay` later, for as long as the trigger
+ * value stays: a sensor in a continuous mode. `overMask` are bits of setReg that are set together with setMask when
+ * the result before was not taken, i.e. the setMask bits were all still set, or more than one measurement was due
+ * (data overrun). Both are worked out before the copy, so the copy may run over setReg and bring flags of its own.
  */
 constexpr uint32_t MAX_MEASURE_COPY = 16;
 struct Measure {
   bool enabled = false;
   bool clearAtStart = false;
-  uint8_t trigMask = 0, trigValue = 0, clearMask = 0, setMask = 0, condMask = 0, copyLen = 0;
+  bool repeat = false;
+  uint8_t trigMask = 0, trigValue = 0, clearMask = 0, setMask = 0, condMask = 0, copyLen = 0, overMask = 0;
   uint16_t trigReg = 0, clearReg = 0, setReg = 0, condReg = 0, copyDst = 0, copySrc = 0;
   uint64_t delay = 0;  // HAL ticks
 };
@@ -507,16 +512,24 @@ ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
   return true;
 }
 
-/** The end of a measurement. The caller holds the sequence lock. */
-ENGINE_INLINE void measureFinish(Device* d) {
+/**
+ * The end of a measurement. The caller holds the sequence lock. `missed`: more than one measurement was due.
+ * True when the next one is to start (see Measure::repeat).
+ */
+ENGINE_INLINE bool measureFinish(Device* d, bool missed) {
   const Measure& ms = d->measure;
-  if (!ms.enabled) return;  // switched off meanwhile
+  if (!ms.enabled) return false;  // switched off meanwhile
   if (!ms.clearAtStart) {
-    if ((d->mem[ms.trigReg] & ms.trigMask) != ms.trigValue) return;  // called off meanwhile
+    if ((d->mem[ms.trigReg] & ms.trigMask) != ms.trigValue) return false;  // called off meanwhile
     d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
   }
+  const bool unread = ms.setMask && (d->mem[ms.setReg] & ms.setMask) == ms.setMask;
   for (uint32_t i = 0; i < ms.copyLen; i++) d->mem[ms.copyDst + i] = d->mem[ms.copySrc + i];
-  if (!ms.condMask || (d->mem[ms.condReg] & ms.condMask)) d->mem[ms.setReg] |= ms.setMask;
+  if (!ms.condMask || (d->mem[ms.condReg] & ms.condMask)) {
+    d->mem[ms.setReg] |= ms.setMask;
+    if (unread || missed) d->mem[ms.setReg] |= ms.overMask;
+  }
+  return ms.repeat;
 }
 
 /** True when the next byte the master reads is going to change `mem` (so the sequence lock must be taken). */

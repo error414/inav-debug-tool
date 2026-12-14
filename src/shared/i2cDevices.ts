@@ -1,6 +1,7 @@
-import { I2cKind, MAX_FAULT_OF, NO_DELAYS, type MeasureRule, type ReadClearRule, type WriteClearRule, type BridgeDeviceStats, type BridgeInfo, type BridgeStats, type I2cTiming, type I2cTraceRecord } from './i2cBridge'
+import { I2cKind, MAX_FAULT_OF, NO_DELAYS, type MeasureRule, type ReadClearRule, type WriteClearRule, type BridgeDeviceStats, type BridgeHold, type BridgeInfo, type BridgeStats, type I2cTiming, type I2cTraceRecord } from './i2cBridge'
 import { BMP280_MEM_SIZE, BMP280_REGISTERS, bmp280Behaviour, describeBmp280, BMP280_MEASURE, bmp280MeasureUs } from './bmp280'
 import { describeIst8310, IST8310_MEASURE, IST8310_MEM_SIZE, IST8310_READ_CLEAR, IST8310_REGISTERS, ist8310Behaviour } from './ist8310'
+import { describeQmc5883l, QMC5883L_MEASURE, QMC5883L_MEM_SIZE, QMC5883L_READ_CLEAR, QMC5883L_REGISTERS, QMC5883L_WRITE_CLEAR, qmc5883lBehaviour, qmc5883lPeriodUs } from './qmc5883l'
 import { describeMs4525, MS4525_MEM_SIZE, ms4525Behaviour } from './ms4525'
 import { describeVl53l0x, VL53L0X_MAX_RANGE_MM, VL53L0X_MEASURE, VL53L0X_MEM_SIZE, VL53L0X_PAGE_REGISTER, VL53L0X_REGISTERS, VL53L0X_WRITE_CLEAR, vl53l0xBehaviour, vl53l0xBudgetUs } from './vl53l0x'
 import { describeLm75, LM75_MEM_SIZE, LM75_REGISTER_BYTES, LM75_REGISTERS, lm75Behaviour } from './lm75'
@@ -326,6 +327,35 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     describe: describeIst8310
   },
   {
+    id: 'qmc5883l',
+    name: 'QMC5883L magnetometer',
+    description:
+      'QST 3-axis compass of the common GY-271 modules. Set the magnetic field along the three axes of the sensor. In continuous mode it measures on its own, 10 to 200 times a second as the flight controller has set it, 3000 LSB per gauss in the ±8 G range and 12000 in the ±2 G range; reading the data clears the data-ready bit, a result nobody read sets the data-skipped bit. One address only. Bridge firmware 0.13.',
+    icon: 'explore',
+    kind: I2cKind.REGMAP,
+    addresses: [0x0d],
+    memSize: QMC5883L_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    defaultAccess: 'ro',
+    registers: QMC5883L_REGISTERS,
+    // Datasheet: ready for I2C 350 us after power-on. No clock stretching.
+    timing: { ...NO_DELAYS, powerOnUs: 350 },
+    readClear: QMC5883L_READ_CLEAR,
+    writeClear: QMC5883L_WRITE_CLEAR,
+    measure: QMC5883L_MEASURE,
+    measureDelayUs: qmc5883lPeriodUs,
+    params: [
+      // Past the 8 G of the sensor, so that the overflow flag can be seen in both ranges.
+      { key: 'fieldX', label: 'Field X', unit: 'µT', min: -1200, max: 1200, step: 0.1, initial: 20 },
+      { key: 'fieldY', label: 'Field Y', unit: 'µT', min: -1200, max: 1200, step: 0.1, initial: 0 },
+      { key: 'fieldZ', label: 'Field Z', unit: 'µT', min: -1200, max: 1200, step: 0.1, initial: 43 },
+      { key: 'temperatureC', label: 'Temperature', unit: '°C', min: -40, max: 85, step: 0.1, initial: 25 }
+    ],
+    behaviour: qmc5883lBehaviour,
+    describe: describeQmc5883l
+  },
+  {
     id: 'ms4525',
     name: 'MS4525DO airspeed sensor',
     description:
@@ -511,9 +541,11 @@ export interface I2cSimStatus {
   bridge: BridgeInfo | null
   bus: Omit<BridgeStats, 'devices'> | null
   devices: I2cDeviceStatus[]
+  /** The line hold of the bridge. Null while it is not known, and with firmware older than 0.14. */
+  hold: BridgeHold | null
 }
 
-export const idleI2cStatus: I2cSimStatus = { running: false, link: 'off', ready: false, error: null, bridge: null, bus: null, devices: [] }
+export const idleI2cStatus: I2cSimStatus = { running: false, link: 'off', ready: false, error: null, bridge: null, bus: null, devices: [], hold: null }
 
 /** Consistent copy of the whole memory of one device. */
 export interface I2cMemorySnapshot {

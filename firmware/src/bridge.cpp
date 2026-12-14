@@ -19,6 +19,8 @@ inline void wr32(uint8_t* p, uint32_t v) {
 
 /** Longest configurable delay; keeps the tick arithmetic far away from overflow. */
 constexpr uint32_t MAX_DELAY_US = 10000000;
+/** Shortest line hold with an end of its own. */
+constexpr uint32_t MIN_HOLD_US = 1000;
 constexpr uint32_t TIMING_BYTES = 24;
 constexpr uint32_t TRACE_PER_FRAME = 256;
 constexpr uint32_t STATS_PER_DEVICE = 26;
@@ -154,6 +156,17 @@ bool Bridge::removeAll() {
   return true;
 }
 
+/** Lets go of the lines, or takes back a hold that waits. False: the I2C core did not follow. */
+bool Bridge::holdEnd() {
+  engine_.holdRelease();
+  const uint32_t t0 = pf_.millis();
+  while (engine_.holdState() != HOLD_IDLE) {
+    if ((uint32_t)(pf_.millis() - t0) > 200) return false;
+    pf_.relax();
+  }
+  return true;
+}
+
 /** addrStretch, writeStretch, readStretch, busyAfterWrite, powerOn in microseconds, sdaDelay in nanoseconds. */
 bool Bridge::readTiming(const uint8_t* p, Timing& t) {
   const uint32_t us[5] = {rd32(p), rd32(p + 4), rd32(p + 8), rd32(p + 12), rd32(p + 16)};
@@ -194,6 +207,7 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
 
     case CMD_RESET: {
       engine_.setTrace(false);
+      holdEnd();
       if (!removeAll()) return reply(cmd, seq, ST_BUSY);
       engine_.setListenOnly(false);  // only now: no device is left that could start answering
       uint32_t scratch[64];
@@ -243,12 +257,49 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
     case CMD_LISTEN: {
       // on: the bridge acknowledges nothing, its devices included, and only watches the bus
       if (len != 1) return reply(cmd, seq, ST_BAD_ARG);
+      if (p[0]) holdEnd();  // a listener never drives a line
       engine_.setListenOnly(p[0] != 0);
       // The I2C core reads the switch with every address byte. Wait for the bus to go idle, so that the answer
       // means "from the next transaction on".
       Op op;
       exec(op);
       return reply(cmd, seq, ST_OK);
+    }
+
+    case CMD_HOLD: {
+      // nothing: only the state. One byte 0: release (or take back a hold that waits). Otherwise lines u8
+      // (bit 0 SDA, bit 1 SCL), duration in us u32 (0 = until released), optionally the address of a device:
+      // the hold then begins after the next transaction in which that device answered.
+      if (len != 0 && len != 1 && len != 5 && len != 6) return reply(cmd, seq, ST_BAD_ARG);
+      if (len == 1) {
+        if (p[0]) return reply(cmd, seq, ST_BAD_ARG);
+        if (!holdEnd()) return reply(cmd, seq, ST_BUSY);
+      } else if (len >= 5) {
+        const uint32_t us = rd32(p + 1);
+        if (p[0] < 1 || p[0] > (HOLD_SDA | HOLD_SCL) || (us && us < MIN_HOLD_US) || us > MAX_DELAY_US) return reply(cmd, seq, ST_BAD_ARG);
+        if (engine_.listenOnly()) return reply(cmd, seq, ST_BAD_ARG);
+        if (len == 6 && !find(p[5])) return reply(cmd, seq, ST_NO_DEVICE);
+        if (!engine_.holdStart(p[0], (uint64_t)us * hal::TICKS_PER_US, len == 6 ? p[5] : -1)) return reply(cmd, seq, ST_HOLD);
+        if (len == 5) {
+          // On an idle bus it begins at once, and the answer says so. A busy bus is not waited for.
+          const uint32_t t0 = pf_.millis();
+          while (engine_.holdState() == HOLD_PENDING && (uint32_t)(pf_.millis() - t0) < 20) pf_.relax();
+        }
+      }
+      while (engine_.holdState() == HOLD_STARTING) pf_.relax();
+      // state u8, lines u8, levels u8, holds u32, then for the running or the last hold: time in us u32 (in steps
+      // of 256 ticks, so it may read a step short),
+      // falling edges of SCL u32, falling edges of SDA u32
+      const uint32_t state = engine_.holdState();
+      out[0] = (uint8_t)state;
+      out[1] = engine_.holdLines();
+      out[2] = pf_.lines ? pf_.lines() : 0x80;
+      wr32(out + 3, engine_.holds);
+      const uint64_t us = (uint64_t)engine_.holdTime256 * 256 / hal::TICKS_PER_US;
+      wr32(out + 7, state == HOLD_PENDING || state == HOLD_WAIT_DEVICE ? 0 : us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)us);
+      wr32(out + 11, engine_.holdSclPulses);
+      wr32(out + 15, engine_.holdSdaFalls);
+      return reply(cmd, seq, ST_OK, 19);
     }
 
     case CMD_DEV_ADD: {
@@ -313,6 +364,7 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       if (len != 1) return reply(cmd, seq, ST_BAD_ARG);
       for (Device*& d : devices_) {
         if (!d || d->addr != p[0]) continue;
+        if (engine_.holdState() == HOLD_WAIT_DEVICE) holdEnd();  // it may wait for this very device
         Op op;
         op.type = OP_INSTALL;
         op.addr = d->addr;
@@ -377,16 +429,19 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
     case CMD_DEV_MEASURE: {
       // addr alone switches it off; otherwise addr, trigReg u16, trigMask, trigValue, delayUs u32, clearReg u16,
       // clearMask, setReg u16, setMask, condReg u16, condMask, copyDst u16, copySrc u16, copyLen,
-      // and optionally flags (bit 0: the clear bits are cleared at the start, not at the end)
-      if (len != 1 && len != 23 && len != 24) return reply(cmd, seq, ST_BAD_ARG);
-      if (len == 24 && (p[23] & ~1)) return reply(cmd, seq, ST_BAD_ARG);
+      // optionally flags (bit 0: the clear bits are cleared at the start, not at the end; bit 1: it repeats while
+      // the trigger value stays) and after them the overrun mask (bits of setReg set when a result was not taken)
+      if (len != 1 && (len < 23 || len > 25)) return reply(cmd, seq, ST_BAD_ARG);
+      if (len >= 24 && (p[23] & ~3)) return reply(cmd, seq, ST_BAD_ARG);
       Device* d = find(p[0]);
       if (!d) return reply(cmd, seq, ST_NO_DEVICE);
       if (d->kind != KIND_REGMAP) return reply(cmd, seq, ST_BAD_ARG);
       Measure ms;
       if (len >= 23) {
         ms.enabled = true;
-        ms.clearAtStart = len == 24 && (p[23] & 1);
+        ms.clearAtStart = len >= 24 && (p[23] & 1);
+        ms.repeat = len >= 24 && (p[23] & 2);
+        ms.overMask = len >= 25 ? p[24] : 0;
         ms.trigReg = rd16(p + 1);
         ms.trigMask = p[3];
         ms.trigValue = p[4];
@@ -401,6 +456,8 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
         ms.copySrc = rd16(p + 20);
         ms.copyLen = p[22];
         if (delayUs > MAX_DELAY_US || ms.copyLen > MAX_MEASURE_COPY) return reply(cmd, seq, ST_BAD_ARG);
+        // A repeating measurement needs a period, and a trigger value that can go away to end it.
+        if (ms.repeat && (delayUs == 0 || ms.clearAtStart)) return reply(cmd, seq, ST_BAD_ARG);
         const uint32_t size = d->memSize;
         if (ms.trigReg >= size || ms.clearReg >= size || ms.setReg >= size || ms.condReg >= size || (uint32_t)ms.copyDst + ms.copyLen > size || (uint32_t)ms.copySrc + ms.copyLen > size)
           return reply(cmd, seq, ST_RANGE);

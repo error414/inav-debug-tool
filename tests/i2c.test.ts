@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import net from 'node:net'
 import { resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -7,7 +8,10 @@ import {
   BridgeParser,
   Cmd,
   crc16,
+  decodeHold,
   decodeStats,
+  encodeHold,
+  HOLD_RELEASE,
   encodeDeviceAdd,
   encodeFault,
   encodeFrame,
@@ -29,10 +33,14 @@ import {
 import { buildResetImage, buildWriteMask, decodePcf8574, defaultGenerator, deviceFaults, deviceParamsAt, deviceType, hasGenerators, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, oledMemSize, oledRamSize, SH1106_GEOMETRY, SH1107_GEOMETRY, SSD1306_GEOMETRY, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
 import { BMP280_NEXT, BMP280_REG, bmp280Behaviour, bmp280Compensate, bmp280MeasureUs, bmp280Raw, decodeBmp280 } from '@shared/bmp280'
 import { decodeIst8310, IST8310_NEXT, IST8310_REG, ist8310Behaviour, ist8310Raw } from '@shared/ist8310'
+import { decodeQmc5883l, QMC5883L_NEXT, QMC5883L_REG, qmc5883lBehaviour, qmc5883lPeriodUs, qmc5883lRaw } from '@shared/qmc5883l'
 import { airspeedMs, decodeMs4525, ms4525Behaviour, ms4525PressureRaw, ms4525TemperatureRaw } from '@shared/ms4525'
 import { decodeLm75, lm75Behaviour, lm75Raw, lm75Temperature } from '@shared/lm75'
 import { decodeOledState, decodeSsd1306State, renderOled, renderSsd1306, SSD1306_HEIGHT, SSD1306_WIDTH } from '@shared/ssd1306'
 import { decodeVl53l0x, VL53L0X_NEXT, VL53L0X_REG, vl53l0xBehaviour, vl53l0xBudgetUs, vl53l0xRangeRaw, vl53l0xResult } from '@shared/vl53l0x'
+
+import { I2cRemote } from '../src/main/i2cRemote'
+import { I2cSimulator } from '../src/main/i2cSim'
 
 const ascii = (text: string): Uint8Array => Uint8Array.from(text, (c) => c.charCodeAt(0))
 
@@ -144,6 +152,34 @@ describe('bus trace', () => {
       [0x1e, true, true, true, [0xde, 0xad], true, 'stop'],
       [0x1e, false, true, true, [0x01, 0x02], true, 'stop']
     ])
+  })
+
+  it('reports where a line hold began and ended, between the transactions around it', () => {
+    const decoder = new TraceDecoder(256)
+    const records = decoder.feed(payload([entry(1, true, 0x1a), 1000, entry(4, false, 0), entry(6, true, 1), 2000, entry(6, false, 1), 7000, entry(1, false, 0x1a), 8000, entry(4, false, 0)]))
+    expect(records.map((r) => [r.id, r.timeUs, r.hold ?? r.address])).toEqual([
+      [1, 1000, 0x0d],
+      [2, 2000, { lines: 'sda', begin: true }],
+      [3, 7000, { lines: 'sda', begin: false, durationUs: 5000 }],
+      [4, 8000, 0x0d]
+    ])
+    // The end alone (its begin was dropped from the trace) has no duration; both lines at once.
+    expect(decoder.feed(payload([entry(6, false, 3), 9000]))[0].hold).toEqual({ lines: 'both', begin: false })
+  })
+
+  it('encodes a line hold and decodes its state', () => {
+    expect([...encodeHold('scl', 250_000)]).toEqual([2, 0x90, 0xd0, 0x03, 0x00])
+    expect([...encodeHold('both', 0, 0x0d)]).toEqual([3, 0, 0, 0, 0, 0x0d])
+    expect([...HOLD_RELEASE]).toEqual([0])
+    const data = new Uint8Array(19)
+    const v = new DataView(data.buffer)
+    data.set([3, 1, 2])
+    v.setUint32(3, 4, true)
+    v.setUint32(7, 12345, true)
+    v.setUint32(11, 9, true)
+    expect(decodeHold(data)).toEqual({ state: 'active', lines: 'sda', sdaHigh: false, sclHigh: true, count: 4, durationUs: 12345, sclPulses: 9, sdaFalls: 0 })
+    data.set([1, 0, 0x80])
+    expect(decodeHold(data)).toMatchObject({ state: 'waitingForBus', lines: null, sdaHigh: null, sclHigh: null })
   })
 
   it('keeps time running when the 32-bit counter of the bridge wraps', () => {
@@ -612,6 +648,109 @@ describe('IST8310', () => {
   })
 })
 
+describe('QMC5883L', () => {
+  const qmc = deviceType('qmc5883l')!
+  const field = { fieldX: 20.1, fieldY: -12, fieldZ: 43.2, temperatureC: 25 }
+  const settle = (mem: Uint8Array, params: Record<string, number> = field): number => {
+    for (let round = 0; round < 5; round++) {
+      const writes = qmc5883lBehaviour(params, mem)
+      if (!writes.length) return round
+      for (const w of writes) mem.set(w.bytes, w.offset)
+    }
+    throw new Error('the behaviour never settles')
+  }
+  const next = (mem: Uint8Array): number[] => Array.from(mem.subarray(QMC5883L_NEXT, QMC5883L_NEXT + 9))
+
+  it('scales 12000 and 3000 LSB per gauss and saturates at 16 bits', () => {
+    expect([qmc5883lRaw(0.1, 120), qmc5883lRaw(-30, 30), qmc5883lRaw(300, 120), qmc5883lRaw(-1200, 30)]).toEqual([
+      { value: 12, overflow: false },
+      { value: -900, overflow: false },
+      { value: 32767, overflow: true },
+      { value: -32768, overflow: true }
+    ])
+  })
+
+  it('starts in stand-by with chip id 0xFF on its only address', () => {
+    const mem = buildResetImage(qmc)
+    expect(mem[QMC5883L_REG.CHIP_ID]).toBe(0xff)
+    expect(decodeQmc5883l(mem)).toMatchObject({ x: 0, y: 0, z: 0, continuous: false, mode: 0, odrHz: 10, rangeGauss: 2, overSampling: 512, dataReady: false, overflow: false, overrun: false, softReset: false })
+    expect(qmc.addresses).toEqual([0x0d])
+    expect(newI2cDevice(qmc, []).address).toBe(0x0d)
+    expect(qmc.timing.powerOnUs).toBe(350)
+    const mask = buildWriteMask(qmc)
+    expect([mask[QMC5883L_REG.DATA], mask[QMC5883L_REG.STATUS], mask[QMC5883L_REG.TEMP], mask[QMC5883L_REG.CONTROL1], mask[QMC5883L_REG.CONTROL2], mask[QMC5883L_REG.PERIOD], mask[QMC5883L_REG.CHIP_ID], mask[QMC5883L_NEXT]]).toEqual([0, 0, 0, 0xff, 0xc1, 0xff, 0, 0])
+  })
+
+  it('leaves timing to the bridge: a result every period while the mode is continuous, with data-ready and data-skipped', () => {
+    expect(qmc.measure).toEqual({
+      trigger: { register: 0x09, mask: 0x03, value: 1 },
+      delayUs: 100000,
+      clear: { register: 0x06, mask: 0 },
+      set: { register: 0x06, mask: 0x01 },
+      copy: { to: 0x00, from: 0x100, length: 9 },
+      repeat: true,
+      overrunMask: 0x04
+    })
+    // flags (repeat) and the overrun mask after the 23 bytes older firmware knows
+    expect(Array.from(encodeMeasure(0x0d, qmc.measure!))).toEqual([0x0d, 0x09, 0, 0x03, 0x01, 0xa0, 0x86, 0x01, 0, 0x06, 0, 0x00, 0x06, 0, 0x01, 0, 0, 0, 0x00, 0, 0x00, 0x01, 9, 0x02, 0x04])
+    expect(encodeMeasure(0x0d, { ...qmc.measure!, overrunMask: undefined }).length).toBe(24)
+    expect(encodeMeasure(0x0d, { ...qmc.measure!, repeat: false, overrunMask: undefined }).length).toBe(23)
+    expect(qmc.readClear).toEqual([{ first: 0x00, last: 0x05, target: 0x06, mask: 0x05 }])
+    // A soft reset takes control 1, the status and the set / reset period back at once.
+    expect(qmc.writeClear).toEqual([0x09, 0x06, 0x0b].map((target) => ({ register: 0x0a, mask: 0x80, target, targetMask: 0xff })))
+    expect(Array.from(encodeWriteClear(0x0d, qmc.writeClear!)).slice(0, 7)).toEqual([0x0d, 0x0a, 0, 0x80, 0x09, 0, 0xff])
+    const mem = buildResetImage(qmc)
+    expect([0x00, 0x05, 0x09, 0x1d].map((control) => ((mem[QMC5883L_REG.CONTROL1] = control), qmc.measureDelayUs!(mem)))).toEqual([100000, 20000, 10000, 5000])
+    expect(qmc5883lPeriodUs(mem)).toBe(5000)
+  })
+
+  it('keeps the next result ready in the scale of the chosen range and touches nothing else', () => {
+    const mem = buildResetImage(qmc)
+    expect(settle(mem)).toBe(1)
+    // ±2 G after power-on: 120 LSB/µT, low byte first; no flags; 25 °C = 2500
+    expect(next(mem)).toEqual([0x6c, 0x09, 0x60, 0xfa, 0x40, 0x14, 0x00, 0xc4, 0x09])
+    // The flight controller picks continuous mode, 200 Hz, ±8 G: 30 LSB/µT.
+    mem[QMC5883L_REG.CONTROL1] = 0x1d
+    expect(settle(mem)).toBe(1)
+    expect(next(mem)).toEqual([0x5b, 0x02, 0x98, 0xfe, 0x10, 0x05, 0x00, 0xc4, 0x09])
+    // Results, data ready, data skipped: all of that is the bridge's business.
+    mem.set(next(mem), 0)
+    mem[QMC5883L_REG.STATUS] = 0x05
+    expect(settle(mem)).toBe(0)
+    expect(decodeQmc5883l(mem)).toMatchObject({ x: 603, y: -360, z: 1296, continuous: true, odrHz: 200, rangeGauss: 8, lsbPerUt: 30, dataReady: true, overrun: true, overflow: false, temperatureRaw: 2500 })
+    expect(qmc.describe!(mem).find(([label]) => label === 'X')![1]).toBe('603 = 20.1 µT')
+  })
+
+  it('reports a field past the range with the overflow flag of that result', () => {
+    const mem = buildResetImage(qmc)
+    settle(mem, { ...field, fieldX: 300, temperatureC: -40 })
+    expect(next(mem)).toEqual([0xff, 0x7f, 0x60, 0xfa, 0x40, 0x14, 0x02, 0x60, 0xf0])
+    mem[QMC5883L_REG.CONTROL1] = 0x11
+    settle(mem, { ...field, fieldX: 300, temperatureC: -40 })
+    expect(next(mem).slice(0, 2).concat(next(mem)[6])).toEqual([0x28, 0x23, 0x00])
+    settle(mem, { ...field, fieldZ: -1200 })
+    expect(next(mem).slice(4, 7)).toEqual([0x00, 0x80, 0x02])
+  })
+
+  it('finishes a soft reset: data to 0, the reset bit last', () => {
+    const mem = buildResetImage(qmc)
+    settle(mem)
+    // What the bridge leaves behind: control 1, status and period already cleared, data and the bit still there.
+    mem.set([1, 2, 3, 4, 5, 6], QMC5883L_REG.DATA)
+    mem[QMC5883L_REG.CONTROL2] = 0xc1
+    expect(qmc5883lBehaviour(field, mem)).toEqual([
+      { offset: 0x00, bytes: [0, 0, 0, 0, 0, 0] },
+      { offset: 0x0a, bytes: [0x00] }
+    ])
+    settle(mem)
+    const fresh = buildResetImage(qmc)
+    settle(fresh)
+    expect(Array.from(mem)).toEqual(Array.from(fresh))
+    mem[QMC5883L_REG.CONTROL2] = 0x80
+    expect(qmc5883lBehaviour(field, mem)).toEqual([{ offset: 0x0a, bytes: [0x00] }])
+  })
+})
+
 describe('MS4525DO', () => {
   const ms = deviceType('ms4525')!
 
@@ -802,7 +941,7 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
 
   it('answers HELLO', async () => {
     const info = await client.hello(2000)
-    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.12' })
+    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.15' })
     expect(info.kinds).toBeGreaterThan(I2cKind.SH1107)
   })
 
@@ -955,6 +1094,57 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     expect(stats.bytesRead).toBeGreaterThanOrEqual(2 + 6)
     await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x0e))
   }, 15000)
+
+  it('simulates a QMC5883L: the bridge measures on its own in continuous mode and resets on command', async () => {
+    const qmc = deviceType('qmc5883l')!
+    const info = await client.hello()
+    const params = { fieldX: 15, fieldY: -30, fieldZ: 45, temperatureC: 20 }
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x0d, kind: qmc.kind, regAddrBytes: 1, autoIncrement: true, memSize: qmc.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(qmc), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x0d, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(qmc)
+    // Left over from a flight controller that was here before: the soft reset has something to take back.
+    image[QMC5883L_REG.CONTROL1] = 0x04
+    image[QMC5883L_REG.PERIOD] = 0x7f
+    for (const run of nonDefaultRuns(image, 0x00, info.maxAtomicWrite)) await client.writeMemory(0x0d, run.offset, run.bytes, info.maxAtomicWrite)
+    await client.request(Cmd.DEV_READ_CLEAR, encodeReadClear(0x0d, qmc.readClear!))
+    await client.request(Cmd.DEV_WRITE_CLEAR, encodeWriteClear(0x0d, qmc.writeClear!))
+    await client.request(Cmd.DEV_MEASURE, encodeMeasure(0x0d, qmc.measure!))
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x0d, 1))
+    // The simulated flight controller resets the sensor, sets continuous mode at 200 Hz in the 8 G range, then
+    // polls the status and reads the data when they are new. This side does what the app does: it keeps the next
+    // result ready, finishes the reset and tells the bridge the period.
+    const seen = { reset: false, readyWithData: false, clearedByRead: false }
+    let periodUs = qmc.measure!.delayUs
+    const deadline = Date.now() + 10000
+    while (!(seen.readyWithData && seen.clearedByRead) && Date.now() < deadline) {
+      const mem = (await client.readMemory(0x0d, 0, qmc.memSize))!.data
+      const s = decodeQmc5883l(mem)
+      if (s.softReset) {
+        // Stand-by, flags and period taken back by the bridge with the write itself, whatever was there before.
+        if (!s.continuous) expect([mem[QMC5883L_REG.CONTROL1] & 0x03, mem[QMC5883L_REG.STATUS]]).toEqual([0, 0])
+        seen.reset = true
+      }
+      for (const w of qmc5883lBehaviour(params, mem)) await client.writeMemory(0x0d, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+      if (qmc5883lPeriodUs(mem) !== periodUs) {
+        periodUs = qmc5883lPeriodUs(mem)
+        await client.request(Cmd.DEV_MEASURE, encodeMeasure(0x0d, { ...qmc.measure!, delayUs: periodUs }))
+      }
+      if (!s.continuous || s.softReset) continue
+      expect([mem[QMC5883L_REG.CONTROL1], mem[QMC5883L_REG.PERIOD]]).toEqual([0x1d, 0x01])
+      // A result is there whole or not at all, in the scale of the range that was ready when it was taken:
+      // 120 LSB/µT before this side has seen the 8 G range, 30 LSB/µT from then on.
+      const result = [s.x, s.y, s.z, s.temperatureRaw]
+      if (result.some((v) => v !== 0)) expect([[1800, -3600, 5400, 2000], [450, -900, 1350, 2000]]).toContainEqual(result)
+      if (s.x !== 450) continue
+      if (s.dataReady) seen.readyWithData = true
+      else if (seen.readyWithData) seen.clearedByRead = true
+    }
+    expect(seen).toEqual({ reset: true, readyWithData: true, clearedByRead: true })
+    expect(periodUs).toBe(5000)
+    const stats = (await client.stats()).devices.find((d) => d.address === 0x0d)!
+    expect(stats.bytesRead).toBeGreaterThanOrEqual(3 + 1 + 6)
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x0d))
+  }, 20000)
 
   it('simulates an MS4525DO: fresh sample first, stale when read again at once', async () => {
     const ms = deviceType('ms4525')!
@@ -1188,4 +1378,260 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     }
     await client.request(Cmd.RESET)
   }, 20000)
+
+  it('holds a bus line low between two transactions, and the flight controller clocks the bus by hand', async () => {
+    const info = await client.hello()
+    await client.request(Cmd.RESET)
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x3c, kind: ssd.kind, regAddrBytes: 0, autoIncrement: false, memSize: ssd.memSize, timing: ssd.timing }))
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x3c, 1))
+    const decoder = new TraceDecoder(info.ticksPerUs)
+    const records: ReturnType<TraceDecoder['feed']> = []
+    client.onEvent = (frame) => {
+      if (frame.cmd === Cmd.EVT_TRACE) records.push(...decoder.feed(frame.payload))
+    }
+    await client.request(Cmd.TRACE, Uint8Array.of(1))
+    const until = async (done: () => Promise<boolean> | boolean, ms = 8000): Promise<void> => {
+      for (const deadline = Date.now() + ms; !(await done()) && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 10))
+    }
+    await until(() => records.some((r) => r.address === 0x3c && r.acked))
+    expect(await client.hold()).toMatchObject({ state: 'idle', sdaHigh: true, sclHigh: true, count: 0 })
+
+    // Until released. The flight controller is drawing: the hold begins after the STOP of the transaction in flight.
+    let hold = decodeHold((await client.request(Cmd.HOLD, encodeHold('sda', 0))).data)
+    expect(['active', 'waitingForBus']).toContain(hold.state)
+    await until(async () => (await client.hold()).state === 'active')
+    expect((await client.raw(Cmd.HOLD, encodeHold('scl', 5000))).status).toBe(Status.HOLD)
+    const transactions = (await client.stats()).devices[0].transactions
+    // Its starts are refused; after 10 ms it clocks the bus: 8 pulses and the clock of a STOP, again and again.
+    await until(async () => (await client.hold()).sclPulses >= 18)
+    hold = await client.hold()
+    expect(hold).toMatchObject({ state: 'active', lines: 'sda', sdaHigh: false, count: 1, sdaFalls: 0 })
+    expect(hold.sclPulses % 9).toBe(0)
+    expect(hold.sclPulses).toBeGreaterThanOrEqual(18)
+    expect((await client.stats()).devices[0].transactions).toBe(transactions)
+    hold = decodeHold((await client.request(Cmd.HOLD, HOLD_RELEASE)).data)
+    expect(hold).toMatchObject({ state: 'idle', sdaHigh: true, sclHigh: true, count: 1 })
+    // The bus works again: the display is found and drawn on.
+    await until(async () => (await client.stats()).devices[0].transactions > transactions + 20)
+    expect((await client.stats()).devices[0].transactions).toBeGreaterThan(transactions + 20)
+
+    // With an end of its own, on both lines.
+    await client.request(Cmd.HOLD, encodeHold('both', 30_000))
+    await until(async () => (await client.hold()).count === 2 && (await client.hold()).state === 'idle')
+    hold = await client.hold()
+    expect(hold).toMatchObject({ state: 'idle', lines: 'both', count: 2, sclPulses: 0, sdaFalls: 0 })
+    expect(hold.durationUs).toBeGreaterThan(29_900)
+    expect(hold.durationUs).toBeLessThan(30_100)
+    await until(() => {
+      const ends = records.filter((r) => r.hold && !r.hold.begin)
+      return ends.length >= 2 && records.some((r) => r.acked && r.timeUs > ends[1].timeUs)
+    })
+    await client.request(Cmd.TRACE, Uint8Array.of(0))
+    client.onEvent = () => undefined
+    const holds = records.filter((r) => r.hold)
+    expect(holds.map((r) => [r.hold!.lines, r.hold!.begin])).toEqual([['sda', true], ['sda', false], ['both', true], ['both', false]])
+    expect(Math.round(holds[3].hold!.durationUs! / 1000)).toBe(30)
+    // Nothing was acknowledged while a line was held, and the entry before a hold is the end of a transaction.
+    for (const [begin, end] of [[holds[0], holds[1]], [holds[2], holds[3]]]) {
+      expect(records.filter((r) => !r.hold && r.acked && r.timeUs > begin.timeUs && r.timeUs < end.timeUs)).toEqual([])
+      expect(records[records.indexOf(begin) - 1].end).toBe('stop')
+    }
+    expect(records.some((r) => r.acked && r.timeUs > holds[3].timeUs)).toBe(true)
+    await client.request(Cmd.RESET)
+  }, 30000)
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+
+describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the MCP tools do)', () => {
+  // The PC build of the bridge behind a TCP port, a fresh one for every connection, as tcp-bridge.mjs serves it.
+  let server: net.Server
+  let port = 0
+  const pushed: unknown[][] = []
+  const simulator = new I2cSimulator({ status: () => undefined, memory: () => undefined, trace: () => undefined, devices: (d) => pushed.push(d) })
+  const remote = new I2cRemote(simulator)
+  type Status = { running: boolean; ready: boolean; bridge: { firmware: string; hardware: string } | null; bus_log_last_id: number; line_hold: { state: string; holds_begun: number; scl_pulses_by_master: number; last_hold_ms?: number }; devices: { address: string; type: string; online: boolean; timing: Record<string, number>; params: Record<string, number>; on_the_bus: boolean; stats: { transactions: number } | null }[] }
+  const status = (): Status => remote.status() as Status
+  const device = (address: string): Status['devices'][number] => status().devices.find((d) => d.address === address)!
+  const until = async (done: () => boolean, ms = 10000): Promise<void> => {
+    for (const deadline = Date.now() + ms; !done() && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 20))
+  }
+
+  beforeAll(async () => {
+    server = net.createServer((sock) => {
+      const child = spawn(simExe, [], { stdio: ['pipe', 'pipe', 'ignore'] })
+      sock.pipe(child.stdin)
+      child.stdout.pipe(sock)
+      child.stdin.on('error', () => undefined)
+      sock.on('error', () => undefined)
+      sock.on('close', () => child.kill())
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    port = (server.address() as net.AddressInfo).port
+  })
+  afterAll(async () => {
+    simulator.stop()
+    await new Promise((r) => setTimeout(r, 200))
+    server.close()
+  })
+
+  it('says why it cannot connect, and does not keep trying behind the back of the caller', async () => {
+    const free = net.createServer()
+    await new Promise<void>((r) => free.listen(0, '127.0.0.1', r))
+    const closed = (free.address() as net.AddressInfo).port
+    await new Promise((r) => free.close(r))
+    await expect(remote.connect({ tcp_port: closed })).rejects.toThrow(/ECONNREFUSED|connect/i)
+    expect(status().running).toBe(false)
+    await expect(remote.connect({})).rejects.toThrow(/serial_port/)
+    await expect(remote.holdLines({ lines: 'sda' })).rejects.toThrow(/not connected/)
+  }, 20000)
+
+  it('connects, reports the firmware and runs the device models as the app does', async () => {
+    // Devices can be listed before there is a bridge; they go on the bus with the connection.
+    await remote.addDevice({ type: 'ssd1306' })
+    expect(device('0x3C')).toMatchObject({ type: 'ssd1306', on_the_bus: false })
+    const connected = (await remote.connect({ tcp_port: port })) as Status
+    expect(connected).toMatchObject({ running: true, ready: true, bridge: { firmware: '0.15', hardware: 'PC simulator of the bridge' } })
+    const added = (await remote.addDevice({ type: 'qmc5883l', params: { fieldX: 30 } })) as { device: Status['devices'][number] }
+    expect(added.device).toMatchObject({ address: '0x0D', type: 'qmc5883l', online: true, params: { fieldX: 30, fieldY: 0 } })
+    expect(pushed.at(-1)).toHaveLength(2)
+    await expect(remote.addDevice({ type: 'nothing' })).rejects.toThrow(/Unknown device type/)
+    await expect(remote.addDevice({ type: 'lm75', address: '0x0D' })).rejects.toThrow(/share the address/)
+    await expect(remote.setDevice({ device: '0x0D', params: { fieldX: 5000 } })).rejects.toThrow(/fieldX must be/)
+    await expect(remote.setDevice({ device: '0x0D', timing: { stretch: 1 } })).rejects.toThrow(/Unknown timing field/)
+    await expect(remote.setDevice({ device: 0x44, online: false })).rejects.toThrow(/No simulated device 0x44/)
+    expect(status().devices).toHaveLength(2)
+
+    // The pretend flight controller puts the compass into continuous mode in the 8 G range (3000 LSB/G), and the
+    // behaviour of the device model keeps the field of the conditions in its data registers.
+    const data = (): string => (remote.readMemory({ device: 'qmc5883l', offset: 0, length: 2 }) as { bytes: string }).bytes
+    await until(() => (device('0x0D').stats?.transactions ?? 0) > 10 && data() === '84 03')
+    expect(data()).toBe('84 03')
+    await remote.setDevice({ device: 13, params: { fieldX: -10 } })
+    await until(() => data() === 'D4 FE')
+    expect(data()).toBe('D4 FE')
+    expect((remote.readMemory({ device: '0x0D', offset: 9, length: 1 }) as { registers: { name: string; value: string }[] }).registers[0].value).toBe('1D')
+  }, 30000)
+
+  it('changes the timing of a device while its transactions are being stretched', async () => {
+    const before = device('0x0D').stats!.transactions
+    // Every address of the compass is now acknowledged 3 s late: for the bridge the bus is never idle for long.
+    expect(((await remote.setDevice({ device: '0x0D', timing: { addr_stretch_us: 3_000_000 } })) as { device: Status['devices'][number] }).device.timing).toMatchObject({ addr_stretch_us: 3_000_000, write_stretch_us: 0 })
+    await until(() => device('0x0D').stats!.transactions > before + 2, 20000)
+    await remote.setDevice({ device: '0x0D', timing: { addr_stretch_us: 0 } })
+    expect(device('0x0D').timing.addr_stretch_us).toBe(0)
+    const after = device('0x0D').stats!.transactions
+    await until(() => device('0x0D').stats!.transactions > after + 20)
+    expect(device('0x0D').stats!.transactions).toBeGreaterThan(after + 20)
+    // Offline and a permanent "no answer" are told apart in the counters.
+    await remote.setDevice({ device: '0x0D', no_answer: { count: 1, of: 1 } })
+    await until(() => ((device('0x0D').stats as { fault_nacks?: number } | null)?.fault_nacks ?? 0) > 2)
+    expect((device('0x0D').stats as unknown as { fault_nacks: number }).fault_nacks).toBeGreaterThan(2)
+    await remote.setDevice({ device: '0x0D', no_answer: { count: 0, of: 1 }, online: false })
+    expect(device('0x0D').online).toBe(false)
+    await remote.setDevice({ device: '0x0D', online: true })
+  }, 60000)
+
+  it('holds a line, shows what the flight controller did about it and has it in the bus log with times', async () => {
+    const mark = status().bus_log_last_id
+    expect(mark).toBeGreaterThan(0)
+    const held = (await remote.holdLines({ lines: 'sda' })) as { line_hold: Status['line_hold']; note: string }
+    expect(['active', 'waiting_for_idle_bus']).toContain(held.line_hold.state)
+    await until(() => status().line_hold.state === 'active' && status().line_hold.scl_pulses_by_master >= 9)
+    expect(status().line_hold).toMatchObject({ state: 'active', lines: 'sda', sda_level: 'low', scl_level: 'high' })
+    expect(status().line_hold.scl_pulses_by_master).toBeGreaterThanOrEqual(9)
+    await expect(remote.holdLines({ lines: 'scl', duration_ms: 5 })).rejects.toThrow(/already held/)
+    await expect(remote.holdLines({ lines: 'scl', duration_ms: 0.5 })).rejects.toThrow(/1 ms to 10 s/)
+    const released = (await remote.releaseLines()) as { line_hold: Status['line_hold'] }
+    expect(released.line_hold).toMatchObject({ state: 'idle', holds_begun: 1, sda_level: 'high' })
+    expect(released.line_hold.last_hold_ms).toBeGreaterThan(10)
+
+    // Armed on the compass: a short hold of the clock right after its next transaction.
+    const armed = (await remote.holdLines({ lines: 'scl', duration_ms: 5, after_device: '0x0D' })) as { line_hold: Status['line_hold'] }
+    expect(['waiting_for_device', 'waiting_for_idle_bus', 'active', 'idle']).toContain(armed.line_hold.state)
+    await until(() => status().line_hold.holds_begun === 2 && status().line_hold.state === 'idle')
+    expect(status().line_hold).toMatchObject({ state: 'idle', lines: 'scl', holds_begun: 2 })
+    expect(Math.round(status().line_hold.last_hold_ms!)).toBe(5)
+
+    type Rec = { id: number; time: string; bridge_ms: number; event?: string; lines?: string; held_for_ms?: number; address?: string; answered?: boolean; bytes?: string }
+    let log = { records: [] as Rec[], last_id: mark, more: false, recording: false }
+    await until(() => {
+      log = remote.busLog({ after_id: mark, limit: 2000 }) as typeof log
+      return log.records.filter((r) => r.event).length >= 4 && log.records.at(-1)!.event === undefined
+    })
+    expect(log.recording).toBe(true)
+    const events = log.records.filter((r) => r.event)
+    expect(events.map((r) => [r.event, r.lines])).toEqual([['line_hold_begins', 'sda'], ['line_hold_ends', 'sda'], ['line_hold_begins', 'scl'], ['line_hold_ends', 'scl']])
+    expect(events[1].held_for_ms).toBeCloseTo(released.line_hold.last_hold_ms!, 0)
+    expect(events[3].held_for_ms).toBeCloseTo(5, 1)
+    // The record before the armed hold is the transaction of the compass it waited for.
+    expect(log.records[log.records.indexOf(events[2]) - 1]).toMatchObject({ address: '0x0D', answered: true })
+    for (let i = 1; i < log.records.length; i++) expect(log.records[i].id).toBeGreaterThan(log.records[i - 1].id)
+    expect(Math.abs(Date.parse(log.records.at(-1)!.time) - Date.now())).toBeLessThan(5000)
+    // The first transactions after each release are answered.
+    expect(log.records.slice(log.records.indexOf(events[3])).some((r) => r.answered)).toBe(true)
+    // Reading on from where the last call ended, and one device at a time.
+    const next = remote.busLog({ after_id: log.last_id, limit: 5 }) as typeof log
+    for (const r of next.records) expect(r.id).toBeGreaterThan(log.last_id)
+    const compass = remote.busLog({ after_id: mark, device: '0x0D', limit: 2000 }) as typeof log
+    expect(compass.records.filter((r) => r.event)).toHaveLength(4)
+    expect(new Set(compass.records.filter((r) => !r.event).map((r) => r.address))).toEqual(new Set(['0x0D']))
+  }, 40000)
+
+  it('is offered by the MCP server as the i2c_* tools, the changing ones only when sending is allowed', async () => {
+    const { McpHost } = await import('../src/main/mcp')
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+    const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js')
+    const freePort = async (): Promise<number> => {
+      const probe = net.createServer()
+      await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r))
+      const found = (probe.address() as net.AddressInfo).port
+      await new Promise((r) => probe.close(r))
+      return found
+    }
+    const host = new McpHost({ session: {} as never, capture: {} as never, i2c: simulator })
+    const names = async (allowWrite: boolean): Promise<{ tools: string[]; call: (name: string, args?: Record<string, unknown>) => Promise<unknown>; close: () => Promise<void> }> => {
+      // A port of its own each time: the HTTP client keeps connections to the one before.
+      const st = await host.apply({ enabled: true, port: await freePort(), allowWrite })
+      expect(st.error).toBeNull()
+      const client = new Client({ name: 'test', version: '0' })
+      await client.connect(new StreamableHTTPClientTransport(new URL(st.url)))
+      const tools = (await client.listTools()).tools.map((t) => t.name).filter((n) => n.startsWith('i2c_'))
+      const call = async (name: string, args: Record<string, unknown> = {}): Promise<unknown> => {
+        const res = (await client.callTool({ name, arguments: args })) as { content: { text: string }[]; isError?: boolean }
+        if (res.isError) throw new Error(res.content[0].text)
+        return JSON.parse(res.content[0].text)
+      }
+      return { tools, call, close: () => client.close() }
+    }
+    try {
+      const readOnly = await names(false)
+      expect(readOnly.tools.sort()).toEqual(['i2c_get_bus_log', 'i2c_list_device_types', 'i2c_read_memory', 'i2c_status'])
+      await readOnly.close()
+      const all = await names(true)
+      expect(all.tools).toHaveLength(12)
+      expect(((await all.call('i2c_list_device_types')) as { type: string }[]).map((t) => t.type)).toContain('qmc5883l')
+      expect(await all.call('i2c_status')).toMatchObject({ ready: true, bridge: { firmware: '0.15' } })
+      // A change through the server reaches the bridge: the field of the compass, then a short hold of the clock.
+      expect(await all.call('i2c_set_device', { device: '0x0D', params: { fieldY: 12.5 }, timing: { busy_after_write_us: 100 } })).toMatchObject({ device: { params: { fieldY: 12.5 }, timing: { busy_after_write_us: 100 } } })
+      const holds = status().line_hold.holds_begun
+      await all.call('i2c_hold_lines', { lines: 'scl', duration_ms: 2 })
+      await until(() => status().line_hold.holds_begun === holds + 1 && status().line_hold.state === 'idle')
+      expect(await all.call('i2c_release_lines')).toMatchObject({ line_hold: { state: 'idle', holds_begun: holds + 1 } })
+      await expect(all.call('i2c_set_device', { device: '0x0D', params: { nothing: 1 } })).rejects.toThrow(/has no parameter/)
+      const log = (await all.call('i2c_get_bus_log', { device: 13, limit: 3 })) as { records: unknown[]; more: boolean }
+      expect(log.records).toHaveLength(3)
+      expect(log.more).toBe(true)
+      await all.close()
+    } finally {
+      await host.stop()
+    }
+  }, 30000)
+
+  it('takes a device off the bus and keeps the list when it disconnects', async () => {
+    expect(await remote.removeDevice({ device: 'ssd1306' })).toMatchObject({ removed: '0x3C', devices_left: ['0x0D qmc5883l'] })
+    expect(status().devices).toHaveLength(1)
+    expect(remote.disconnect()).toMatchObject({ running: false, bridge: null })
+    expect(status().devices.map((d) => [d.address, d.on_the_bus])).toEqual([['0x0D', false]])
+  }, 10000)
 })

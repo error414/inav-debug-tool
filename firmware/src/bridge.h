@@ -9,7 +9,7 @@ namespace bridge {
 
 constexpr uint8_t PROTOCOL_VERSION = 1;
 constexpr uint8_t FW_MAJOR = 0;
-constexpr uint8_t FW_MINOR = 12;
+constexpr uint8_t FW_MINOR = 15;
 
 constexpr uint8_t SYNC1 = 0xA5;
 constexpr uint8_t SYNC2 = 0x5A;
@@ -21,6 +21,7 @@ enum Cmd : uint8_t {
   CMD_GET_STATS = 0x04,
   CMD_TRACE = 0x05,
   CMD_LISTEN = 0x06,
+  CMD_HOLD = 0x07,
   CMD_DEV_ADD = 0x10,
   CMD_DEV_REMOVE = 0x11,
   CMD_DEV_SET_TIMING = 0x12,
@@ -47,6 +48,7 @@ enum Status : uint8_t {
   ST_BUSY = 6,  // the bus did not go idle in time
   ST_NOT_MODIFIED = 7,
   ST_RANGE = 8,
+  ST_HOLD = 9,  // a line hold is already waiting or active
 };
 
 enum : uint8_t { SPACE_MEM = 0, SPACE_WRITE_MASK = 1 };
@@ -61,6 +63,8 @@ struct Platform {
   uint16_t cpuMhz;
   uint8_t sdaPin, sclPin;
   uint32_t baud;
+  /** Levels of the bus lines right now: bit 0 SDA, bit 1 SCL (1 = high). May be null. */
+  uint8_t (*lines)();
 };
 
 uint16_t crc16(const uint8_t* data, size_t len, uint16_t crc = 0xFFFF);
@@ -83,6 +87,7 @@ class Bridge {
   void destroy(Device* d);
   bool removeAll();
   static bool readTiming(const uint8_t* p, Timing& t);
+  bool holdEnd();
 
   Engine& engine_;
   Platform pf_;

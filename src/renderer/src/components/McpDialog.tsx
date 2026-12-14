@@ -11,7 +11,7 @@ interface Props {
 
 const validPort = (text: string): boolean => /^\d+$/.test(text) && Number(text) >= 1024 && Number(text) < 65536
 
-/** Settings of the built-in MCP server that lets AI agents read the capture and send MSP. */
+/** Settings of the built-in MCP server that lets AI agents read the capture, send MSP and drive the I2C device simulator. */
 export function McpDialog({ status, onApply, onClose, onNotify }: Props): ReactNode {
   const { settings } = status
   const [port, setPort] = useState(String(settings.port))
@@ -38,7 +38,7 @@ export function McpDialog({ status, onApply, onClose, onNotify }: Props): ReactN
       }
     >
       <p style={{ marginTop: 0 }}>
-        Lets an AI agent (Claude Code, Claude Desktop or any other MCP client) look at the captured traffic, look up message definitions and send MSP through this app. The server only listens on this computer.
+        Lets an AI agent (Claude Code, Claude Desktop or any other MCP client) look at the captured traffic, look up message definitions and send MSP through this app, and drive the I2C device simulator (devices, timing, faults, bus log). It is one server for all screens. The server only listens on this computer.
       </p>
 
       <div className="row" style={{ margin: '16px 0', color: 'var(--md-sys-color-on-surface)' }}>
@@ -63,8 +63,8 @@ export function McpDialog({ status, onApply, onClose, onNotify }: Props): ReactN
         <Checkbox
           checked={settings.allowWrite}
           onChange={(allowWrite) => apply({ allowWrite })}
-          label="Allow the agent to send MSP and start or stop the session"
-          title="Without this only the read-only tools are offered: status, captured messages, summary and definitions"
+          label="Allow the agent to send MSP, start or stop the session and change the I2C simulator"
+          title="Without this only the read-only tools are offered: status, captured messages, summary and definitions, and for the I2C simulator its status, bus log and device memory"
         />
       </div>
 

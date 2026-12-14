@@ -1,4 +1,5 @@
 import type { AdsbSimSettings, AdsbSimStatus, AdsbVehicleConfig } from './adsb'
+import type { I2cHoldLines } from './i2cBridge'
 import type { I2cDeviceConfig, I2cMemorySnapshot, I2cSimSettings, I2cSimStatus, I2cTraceRecord } from './i2cDevices'
 
 /** Physical direction of the bytes on the wire. */
@@ -126,6 +127,12 @@ export interface MspDebugApi {
   i2cSetDevices(devices: I2cDeviceConfig[]): Promise<I2cSimStatus>
   i2cSetTrace(on: boolean): Promise<I2cSimStatus>
   i2cSetListenOnly(on: boolean): Promise<I2cSimStatus>
+  /** Pulls bus lines low between two transactions; `durationUs` 0 holds them until i2cReleaseHold(). Bridge firmware 0.14. */
+  i2cHoldLines(lines: I2cHoldLines, durationUs: number): Promise<{ ok: boolean; error?: string }>
+  i2cReleaseHold(): Promise<{ ok: boolean; error?: string }>
+  /** The device list the main process has; it differs from the window's after the MCP server changed it. */
+  i2cGetDevices(): Promise<I2cDeviceConfig[]>
+  onI2cDevices(cb: (devices: I2cDeviceConfig[]) => void): () => void
   /** Writes memory of a simulated device; the flight controller never reads a half-written value. */
   i2cWriteMemory(id: string, offset: number, data: Uint8Array): Promise<{ ok: boolean; error?: string }>
   i2cStatus(): Promise<I2cSimStatus>

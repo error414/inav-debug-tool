@@ -7,7 +7,7 @@ A desktop toolbox for debugging INAV. On startup you pick a mode:
 - **Debug log** – a standalone view of the firmware log (`MSP_DEBUGMSG`) with a single connection to the flight controller,
   an equivalent of `dbg-tool`.
 - **Device simulator** – simulates a peripheral connected to the flight controller: an **ADS-B receiver** on a UART,
-  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280 barometer, an IST8310 compass, an MS4525DO airspeed sensor, a VL53L0X laser rangefinder, an LM75 temperature sensor) through an ESP32 bridge.
+  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280 barometer, an IST8310 or QMC5883L compass, an MS4525DO airspeed sensor, a VL53L0X laser rangefinder, an LM75 temperature sensor) through an ESP32 bridge.
 
 ```
 INAV Configurator  ──TCP/UDP──►  MSP pass-through  ──COM port──►  Flight controller
@@ -128,6 +128,24 @@ app is; the app only keeps the next result ready and carries out the soft reset 
 polarity. Addresses, scale, range and the 50 ms power-on time are from datasheet V1.8, the register map, its defaults
 and the DRDY behaviour from V1.0. The temperature output, the DRDY pin and DOR are not simulated.
 
+**QMC5883L** (address 0x0D, the only one): the compass of the common GY-271 modules. Set the magnetic field along the
+three sensor axes in µT and the temperature. The part starts in stand-by; once the flight controller has put it into
+continuous mode it measures on its own, 10, 50, 100 or 200 times a second as the ODR bits say, and every result
+appears in the data registers in one piece with DRDY set, at 12000 LSB/G in the ±2 G range and 3000 LSB/G in the ±8 G
+range. Reading a data register clears DRDY; a result that is replaced before anybody read it sets DOR (data skipped),
+so a flight controller that polls slower than the part measures sees DRDY and DOR together, as on the real part. A
+field past the range saturates at ±32767 and sets OVL. A soft reset (bit 7 of control register 2) takes the part back
+to stand-by with the write itself. All of that is timed and done by the bridge (firmware 0.13: repeating measurement);
+the app keeps the next result ready and finishes the reset (data registers to 0, the reset bit back to 0). The app
+follows the flight controller with a delay of about 50 ms, which shows in two places: a new range or ODR counts from
+the first measurement after that delay – so the first result after leaving stand-by comes after the period that was
+set before, 100 ms after a reset – and the reset bit reads 1 for that long. INAV drives the part with
+`mag_hardware = QMC5883`: soft reset, chip id 0xFF and control register 1 back at 0 to detect it, then 200 Hz, ±8 G,
+and for every sample the status first and the six data bytes when DRDY is set. Everything is from datasheet 1.0
+(February 2016) except what it leaves open: the default of the set / reset period register (0x0B) and the contents of
+0x0C are taken as 0, and the temperature output, whose offset the datasheet calls uncalibrated, is 100 LSB/°C from
+0 °C. Pointer roll-over, the DRDY pin, the over-sampling ratio and noise are not simulated.
+
 **MS4525DO** (addresses 0x28 / 0x36 / 0x46): the usual I2C airspeed sensor (±1 psi, output type A). It has no
 registers: every read returns the latest sample, two bytes of status and 14-bit pressure, then two bytes with the
 11-bit temperature. Set the differential pressure in Pa (positive = airflow, the way flight controller drivers count
@@ -161,6 +179,21 @@ the part, not checked against the datasheet. The OS output and the 100 ms conver
 **Bus log** lists every transaction the bridge sees, including addresses nobody answers – useful for finding out
 what the flight controller is looking for.
 
+**Hold low** (tab **Device**, under **Faults**; bridge firmware 0.14) is a fault of the bus, not of one device: the bridge pulls
+SDA, SCL or both low while no transaction is running, like a device that hangs, for 1 ms to 10 s or until
+**Release**. Asked for in the middle of a transaction it waits for the STOP, so the hold always begins between two
+transactions; the line next to the button says so while it waits. While a line is held the bridge keeps it low
+whatever the flight controller does, acknowledges nothing and follows no transaction, and afterwards the bus is
+clean again: what the flight controller was in the middle of at the release is not taken for a transaction, the
+next real one is answered. The same line shows what the flight controller did about it – the falling edges of SCL
+(the clock pulses of a driver that clocks the bus free by hand, START attempts) and of SDA – and the levels of both
+lines; the log has an entry where the hold began and where it ended, with its length. A line the bridge holds
+itself cannot show what the master does with it: with SDA held the SCL pulses are counted, with SCL held the SDA
+edges. With SDA held the flight controller sees a busy bus between its transactions (BUSY of an STM32H7 / AT32
+peripheral), which is what its bus recovery is for; clock stretching in the timing of a device is the other
+fault, a transfer that stops making progress. Not simulated: a hold that begins in the middle of a byte, and a
+line driven high.
+
 Without hardware: `cd firmware && pio run -e sim`, then `node firmware/host/tcp-bridge.mjs` and connect over **TCP**.
 That runs the same firmware code on the PC with a pretend flight controller drawing on the display.
 
@@ -170,7 +203,8 @@ that does more than hold memory gets a `behaviour` function (see `src/shared/bmp
 device memory whenever the flight controller has changed it, and applies the memory writes it returns. What must
 happen on time is left to the bridge: `measure` (a register write starts a measurement that ends after a set time
 with a result, a mode change and a ready bit) and `readClear` (status bits a read clears), see `src/shared/ist8310.ts`; `writeClear` (status bits a register write
-clears) and `pageRegister` (a register that selects one of several pages of registers), see `src/shared/vl53l0x.ts`; `registerBytes` (several bytes behind every register address), see `src/shared/lm75.ts`.
+clears) and `pageRegister` (a register that selects one of several pages of registers), see `src/shared/vl53l0x.ts`; `registerBytes` (several bytes behind every register address), see `src/shared/lm75.ts`; a `measure` with `repeat` and `overrunMask` (a sensor that measures on its own
+in a continuous mode and flags results nobody read), see `src/shared/qmc5883l.ts`.
 
 ### UDP and INAV Configurator on the same computer
 
@@ -223,6 +257,27 @@ claude mcp add --transport http inav-debug-tool http://127.0.0.1:5762/mcp
 
 The last three tools can be disabled in the dialog (the *Allow the agent to send MSP…* option), leaving the agent read-only.
 
+The I2C device simulator can be driven the same way, without the window (the app has to run, with the MCP server
+on; the same **MCP** button is in the top bar of the I2C simulator). The tools work on the simulator the window shows: the device list is shared, a device added by a tool appears
+in the window and its model runs exactly as it does there, for as long as the app runs.
+
+| Tool | Description |
+| --- | --- |
+| `i2c_list_device_types` | device types with their addresses, default timing and parameters |
+| `i2c_status` | connection, firmware version of the bridge, bus counters, line hold with the levels of SDA and SCL, every device with its settings and counters |
+| `i2c_get_bus_log` | transactions with timestamps since `after_id`, optionally of one address; line holds included |
+| `i2c_read_memory` | registers of a device as the bridge has them, including what the flight controller wrote |
+| `i2c_connect`, `i2c_disconnect` | start on a serial port (`serial_port`) or on the PC simulator of the bridge (`tcp_port`); fails with the reason, e.g. when the port is open in another program |
+| `i2c_add_device`, `i2c_remove_device` | by type id and address, default timing and parameters unless given |
+| `i2c_set_device` | online / offline, timing (`addr_stretch_us`, `write_stretch_us`, `read_stretch_us`, `busy_after_write_us`, …), parameters (e.g. `fieldX` of the QMC5883L), rate of the "no answer" fault |
+| `i2c_hold_lines`, `i2c_release_lines` | the line hold: `lines` `sda` / `scl` / `both`, `duration_ms` or until released, optionally `after_device` |
+| `i2c_set_recording` | bus log on / off |
+
+The tools from `i2c_connect` on are disabled together with sending MSP. A serial port belongs to one program:
+`i2c_connect` on a port the window already uses returns the running simulator, on a port another program holds it
+fails and says so. A change of timing is applied between two transactions; while a device stretches the clock the
+app keeps asking until the transaction is over (up to the longest stretch), so setting a stretch back to 0 works.
+
 ## Message definitions
 
 The app ships a copy of `msp_messages.json` and `inav_enums.json` from INAV (`docs/development/msp`),
@@ -237,12 +292,13 @@ in the top bar; the app remembers it across restarts.
 | `src/shared/defs/` | loading the definitions, payload decoder and encoder driven by JSON |
 | `src/main/proxy.ts` | proxy: serial port / TCP on the FC side, TCP server / UDP on the configurator side |
 | `src/main/mcp.ts` | MCP server and its tools |
+| `src/main/i2cRemote.ts` | the I2C simulator for the MCP server: the `i2c_*` tools |
 | `src/shared/mavlink.ts`, `src/shared/adsb.ts` | MAVLink v1/v2 codec, aircraft model, presets and position-along-route calculation |
 | `src/main/adsbSim.ts` | ADS-B simulator (timing, sending, reading FC telemetry) |
 | `src/renderer/src/adsb/` | simulator UI: map (Leaflet), aircraft list, form |
 | `firmware/` | ESP32 firmware of the I2C bridge (PlatformIO), its tests and PC build |
 | `src/shared/i2cBridge.ts` | UART protocol of the bridge: framing, payloads, request / response client, bus trace decoder |
-| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/ist8310.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/lm75.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, IST8310, MS4525DO, VL53L0X and LM75 models |
+| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/ist8310.ts`, `src/shared/qmc5883l.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/lm75.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, IST8310, QMC5883L, MS4525DO, VL53L0X and LM75 models |
 | `src/main/i2cSim.ts` | I2C simulator: configures the bridge, mirrors device memory, passes on memory writes |
 | `src/renderer/src/i2c/` | I2C simulator UI: device list, virtual display, I/O expander pins, sensor conditions and registers, timing, bus log |
 | `src/renderer/src/components/` | UI (Material Design 3) |

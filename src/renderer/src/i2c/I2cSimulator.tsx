@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BRIDGE_DEFAULT_BAUD, MAX_DELAY_US, MAX_FAULT_OF, MAX_SDA_DELAY_NS, type I2cTiming } from '@shared/i2cBridge'
+import { BRIDGE_DEFAULT_BAUD, MAX_DELAY_US, MAX_FAULT_OF, MAX_SDA_DELAY_NS, MIN_HOLD_US, type BridgeHold, type I2cHoldLines, type I2cTiming } from '@shared/i2cBridge'
 import {
   decodePcf8574,
   deviceFaults,
@@ -25,8 +25,9 @@ import {
 import { pressureAltitudeM } from '@shared/bmp280'
 import { airspeedMs } from '@shared/ms4525'
 import { decodeOledState } from '@shared/ssd1306'
-import type { PortInfo } from '@shared/types'
+import type { McpSettings, McpStatus, PortInfo } from '@shared/types'
 import { LeaveDialog } from '../components/LeaveDialog'
+import { McpDialog } from '../components/McpDialog'
 import { Button, cx, FilterChip, Icon, IconButton, Menu, Segmented, SelectField, Snackbar, Switch, Tabs, TextField, type MenuProps } from '../components/ui'
 import { usePersistentState } from '../store/hooks'
 import { Pcf8574Port, Pcf8574StateList } from './Pcf8574View'
@@ -188,10 +189,34 @@ function FaultEditor({ device, dropped, onChange }: { device: I2cDeviceConfig; d
   )
 }
 
+const HOLD_NAMES: Record<I2cHoldLines, string> = { sda: 'SDA', scl: 'SCL', both: 'SDA and SCL' }
+
+/** What the hold is doing, and what the flight controller did about it. */
+function holdText(hold: BridgeHold): string {
+  const lines = hold.lines ? HOLD_NAMES[hold.lines] : 'A line'
+  const seen = `${hold.sclPulses} SCL pulses, ${hold.sdaFalls} SDA falling edges by the master`
+  if (hold.state === 'active') return `${lines} held low for ${(hold.durationUs / 1e6).toFixed(1)} s · ${seen}`
+  if (hold.state === 'waitingForBus') return `Waiting for the end of the transaction in progress to pull ${lines} low`
+  if (hold.state === 'waitingForDevice') return `Waiting for the next transaction of the device to pull ${lines} low`
+  const levels = hold.sdaHigh === null ? '' : ` · now SDA ${hold.sdaHigh ? 'high' : 'low'}, SCL ${hold.sclHigh ? 'high' : 'low'}`
+  return hold.count ? `Last hold: ${lines}, ${(hold.durationUs / 1000).toFixed(2)} ms · ${seen}${levels}` : `No line held yet${levels}`
+}
+
 /** `markForeign`: point out the lines another device answered, where the bridge answers for its own as well. */
 function TraceLine({ record, first, markForeign }: { record: I2cTraceRecord; first: number; markForeign: boolean }): ReactNode {
   const shown = record.bytes.slice(0, TRACE_BYTES_SHOWN)
   const more = record.bytes.length - shown.length
+  if (record.hold) {
+    return (
+      <div className="trace-line hold">
+        <span className="muted">{((record.timeUs - first) / 1000).toFixed(3)}</span>
+        <span className="trace-hold">
+          {HOLD_NAMES[record.hold.lines]} {record.hold.begin ? 'held low by the bridge' : 'released'}
+          {record.hold.durationUs !== undefined && <span className="muted"> after {(record.hold.durationUs / 1000).toFixed(3)} ms</span>}
+        </span>
+      </div>
+    )
+  }
   return (
     <div className={cx('trace-line', !record.acked && 'nack', record.end === 'timeout' && 'timeout')}>
       <span className="muted">{((record.timeUs - first) / 1000).toFixed(3)}</span>
@@ -223,7 +248,7 @@ function conditionsNote(device: I2cDeviceConfig, live: boolean): string | undefi
   if (type && !live && hasGenerators(type, device)) return undefined
   const p = type ? deviceParamsAt(type, device, Date.now()) : (device.params ?? {})
   if (device.type === 'bmp280') return `Standard atmosphere altitude at this pressure: ${pressureAltitudeM(p.pressureHpa ?? 1013.25).toFixed(0)} m`
-  if (device.type === 'ist8310') {
+  if (device.type === 'ist8310' || device.type === 'qmc5883l') {
     const [x, y, z] = [p.fieldX ?? 20, p.fieldY ?? 0, p.fieldZ ?? 43]
     return `Total field ${Math.hypot(x, y, z).toFixed(1)} µT (the Earth's field is 25-65 µT) · direction in the sensor's X-Y plane ${((Math.atan2(y, x) * 180) / Math.PI).toFixed(0)}°`
   }
@@ -251,6 +276,9 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
   const [devices, setDevices] = usePersistentState<I2cDeviceConfig[]>('i2c.devices', [])
   const [look, setLook] = usePersistentState<{ colour: OledColour; grid: boolean }>('i2c.look', { colour: 'white', grid: true })
   const [traceAll, setTraceAll] = usePersistentState('i2c.traceAll', false)
+  const [holdForm, setHoldForm] = usePersistentState<{ lines: I2cHoldLines; ms: string }>('i2c.hold', { lines: 'sda', ms: '100' })
+  // False until the device list of the main process has been looked at: see the effect that pushes the list.
+  const [hydrated, setHydrated] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [status, setStatus] = useState<I2cSimStatus>(idleI2cStatus)
   const [memory, setMemory] = useState<Record<string, I2cMemorySnapshot>>({})
@@ -263,6 +291,13 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
   const [tab, setTab] = useState<SideTab>('device')
   const lastError = useRef<string | null>(null)
   const traceEnd = useRef<HTMLDivElement>(null)
+  const fromMain = useRef<string | null>(null)
+  const [mcp, setMcp] = useState<McpStatus | null>(null)
+  const [mcpOpen, setMcpOpen] = useState(false)
+  const applyMcp = useCallback(async (settings: McpSettings) => setMcp(await window.mspDebug.setMcp(settings)), [])
+  useEffect(() => {
+    void window.mspDebug.getMcp().then(setMcp)
+  }, [])
 
   const notify = useCallback((message: string) => setSnack(message), [])
   const closeSnack = useCallback(() => setSnack(null), [])
@@ -286,14 +321,28 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
     const offMemory = window.mspDebug.onI2cMemory((snapshot) => setMemory((prev) => ({ ...prev, [snapshot.id]: snapshot })))
     const offTrace = window.mspDebug.onI2cTrace((records) => setTrace((prev) => [...prev, ...records].slice(-TRACE_KEEP)))
     void window.mspDebug.i2cStatus().then(setStatus)
+    // The list of the main process wins where it has one: it may have been changed through the MCP server
+    // while this screen was closed. Otherwise the list saved here is the one to simulate.
+    const adopt = (list: I2cDeviceConfig[]): void => {
+      fromMain.current = JSON.stringify(list)
+      setDevices(list)
+    }
+    const offDevices = window.mspDebug.onI2cDevices(adopt)
+    void window.mspDebug
+      .i2cGetDevices()
+      .then((list) => {
+        if (list.length > 0) adopt(list)
+      })
+      .finally(() => setHydrated(true))
     // Coming back to a simulator that kept running: show what the devices hold right now.
     void window.mspDebug.i2cMemory().then((snapshots) => setMemory((prev) => ({ ...Object.fromEntries(snapshots.map((s) => [s.id, s])), ...prev })))
     return () => {
       offStatus()
       offMemory()
       offTrace()
+      offDevices()
     }
-  }, [refreshPorts])
+  }, [refreshPorts, setDevices])
 
   useEffect(() => {
     if (!link.serialPath && ports.length > 0) setLink({ ...link, serialPath: ports[0].path })
@@ -301,8 +350,12 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
 
   // The bridge always simulates the devices as currently edited.
   useEffect(() => {
-    void window.mspDebug.i2cSetDevices(devices).then(setStatus)
-  }, [devices])
+    if (!hydrated) return
+    // A list that just came from the main process is not sent back: it may have moved on there already.
+    const echo = JSON.stringify(devices) === fromMain.current
+    fromMain.current = null
+    if (!echo) void window.mspDebug.i2cSetDevices(devices).then(setStatus)
+  }, [devices, hydrated])
 
   useEffect(() => {
     if (status.error && status.error !== lastError.current && running) notify(status.error)
@@ -369,6 +422,17 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
     })
   }
 
+  const holdMs = Number(holdForm.ms)
+  const holdMsValid = holdForm.ms.trim() === '' || (Number.isFinite(holdMs) && holdMs * 1000 >= MIN_HOLD_US && holdMs * 1000 <= MAX_DELAY_US)
+  const holdLines = async (): Promise<void> => {
+    const res = await window.mspDebug.i2cHoldLines(holdForm.lines, holdForm.ms.trim() === '' ? 0 : Math.round(holdMs * 1000))
+    if (!res.ok) notify(res.error ?? 'Could not hold the line')
+  }
+  const releaseHold = async (): Promise<void> => {
+    const res = await window.mspDebug.i2cReleaseHold()
+    if (!res.ok) notify(res.error ?? 'Could not release the line')
+  }
+
   const clearDisplayRam = async (id: string, size: number): Promise<void> => {
     const res = await window.mspDebug.i2cWriteMemory(id, 0, new Uint8Array(size))
     if (!res.ok) notify(`Could not write the display RAM: ${res.error ?? 'unknown error'}`)
@@ -389,6 +453,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
   const linkDot = status.ready ? 'ok' : status.link === 'off' ? '' : 'warn'
   const listening = running ? (status.bus?.listenOnly ?? !!link.listenOnly) : !!link.listenOnly
   const linkText = status.ready ? (status.bus?.listenOnly ? 'listening only' : 'ready') : status.link === 'off' ? 'offline' : status.link === 'open' ? 'looking for the bridge' : status.link
+  const holding = !!status.hold && status.hold.state !== 'idle'
   const selectedStatus = selected ? status.devices.find((d) => d.id === selected.id) : undefined
   const selectedMemory = selected ? (memory[selected.id]?.data ?? null) : null
   const oled = selectedType?.oled
@@ -396,7 +461,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
   const pcfState = useMemo(() => (selected?.type === 'pcf8574' && selectedMemory ? decodePcf8574(selectedMemory) : null), [selected?.type, selectedMemory])
   // The log follows the selected device unless all of the bus is asked for.
   const traceAddress = traceAll || !selected ? null : selected.address
-  const shownTrace = useMemo(() => (traceAddress === null ? trace : trace.filter((r) => r.address === traceAddress)).slice(-TRACE_SHOWN), [trace, traceAddress])
+  const shownTrace = useMemo(() => (traceAddress === null ? trace : trace.filter((r) => r.hold || r.address === traceAddress)).slice(-TRACE_SHOWN), [trace, traceAddress])
   const traceStart = shownTrace[0]?.timeUs ?? 0
 
   return (
@@ -423,6 +488,10 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
           </span>
         )}
         <span className="spacer" />
+        <Button variant="text" icon="smart_toy" onClick={() => setMcpOpen(true)} title={mcp?.running ? `MCP server is running at ${mcp.url}: an AI agent can drive this simulator with the i2c_* tools` : 'MCP server for AI agents (off)'}>
+          MCP
+          <span className={cx('dot', mcp?.error ? 'err' : mcp?.running ? 'ok' : '')} />
+        </Button>
         {themeButton}
       </header>
 
@@ -640,6 +709,46 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                   <div className="section">
                     <h3>Faults</h3>
                     <FaultEditor key={selected.id} device={selected} dropped={selectedStatus?.faultNacks} onChange={(faults) => updateDevice({ ...selected, faults })} />
+                    <div className="body-small muted hold-title">Whole bus: hold a line low between two transactions</div>
+                    <div className="hold-bar">
+                      <SelectField
+                        dense
+                        label="Hold low"
+                        value={holdForm.lines}
+                        onChange={(v) => setHoldForm({ ...holdForm, lines: v as I2cHoldLines })}
+                        options={[
+                          { value: 'sda', label: 'SDA' },
+                          { value: 'scl', label: 'SCL' },
+                          { value: 'both', label: 'SDA + SCL' }
+                        ]}
+                        disabled={holding}
+                        style={{ flex: 1 }}
+                        title="Bus fault: the bridge pulls the line low while no transaction is running, like a device that hangs, and keeps it low whatever the flight controller does. Needs bridge firmware 0.14."
+                      />
+                      <TextField
+                        dense
+                        label="For (ms)"
+                        value={holdForm.ms}
+                        onChange={(v) => setHoldForm({ ...holdForm, ms: v })}
+                        invalid={!holdMsValid}
+                        disabled={holding}
+                        placeholder="until released"
+                        style={{ flex: 1 }}
+                        fieldTitle="1 to 10000 ms. Empty: until Release."
+                      />
+                      {holding ? (
+                        <Button variant="danger" dense icon="link_off" onClick={() => void releaseHold()}>
+                          Release
+                        </Button>
+                      ) : (
+                        <Button variant="tonal" dense icon="vertical_align_bottom" onClick={() => void holdLines()} disabled={!status.ready || !holdMsValid || listening}>
+                          Hold
+                        </Button>
+                      )}
+                      <span className={cx('body-small hold-state', status.hold?.state === 'active' ? 'error-text' : 'muted')}>
+                        {status.hold ? holdText(status.hold) : status.ready && bridge && bridge.firmwareMinor < 14 ? 'Holding a line needs bridge firmware 0.14.' : 'Pulls a bus line low between two transactions.'}
+                      </span>
+                    </div>
                   </div>
                 </>
               ) : (
@@ -714,6 +823,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
       </main>
 
       {menu && <Menu {...menu} />}
+      {mcpOpen && mcp && <McpDialog status={mcp} onApply={applyMcp} onClose={() => setMcpOpen(false)} onNotify={notify} />}
       {leaving && <LeaveDialog what="The I2C bridge" onCancel={() => setLeaving(false)} onKeep={onBack} onDisconnect={() => void window.mspDebug.i2cStop().then(onBack)} />}
       {snack && <Snackbar message={snack} onClose={closeSnack} />}
     </div>

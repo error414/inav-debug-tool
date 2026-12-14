@@ -53,6 +53,7 @@ The I2C core is the only one that writes device memory, and it never waits for t
 
 A transaction is everything from START to STOP. Unknown addresses are not acknowledged. If the bus stalls in the
 middle of a transaction (flight controller reset), the bridge releases both lines after a few hundred milliseconds.
+A line hold (see "Line hold") is not a transaction and has no such limit.
 
 ### Listening to real devices
 
@@ -104,7 +105,11 @@ A register map can also do things a sensor does on its own, at the right moment 
   cleared (mode back to idle) and the bits `setMask` of `setReg` are set (data ready; only if `condMask` is 0 or
   `condReg & condMask` is not). If the trigger value is gone by then, nothing happens. With flag bit 0 (firmware 0.8)
   the `clearMask` bits are cleared by the starting write itself instead – a start bit that only confirms the command,
-  as on a VL53L0X – and the measurement cannot be called off. The end is exact for the
+  as on a VL53L0X – and the measurement cannot be called off. With flag bit 1 (firmware 0.13) the measurement
+  repeats: when one ends the next one starts, `delayUs` later, for as long as the trigger value stays – a sensor in a
+  continuous mode, such as a QMC5883L. An overrun mask can be given with it: bits of `setReg` that are set as well
+  when the result before was not taken, i.e. the `setMask` bits were still set or more than one measurement was due.
+  That is decided before the copy, so the copy may run over `setReg` and bring flags of its own. The end is exact for the
   master: a transaction addressed to the device after the delay always sees the result. For the PC it shows within
   about 50 µs while the bus is idle.
 
@@ -123,6 +128,13 @@ Per device, changeable at any time:
 
 Delays up to 10 s, SDA delay up to 100 µs.
 
+Since firmware 0.15 the bridge also holds SCL low by itself, with all stretches at 0, while it does its own work
+around an acknowledge and before the first bit of a byte it sends (a measurement that ends, rules, the trace). The
+master cannot clock a bit before the bridge is ready for it; normally that is shorter than the low time of the clock
+and not visible. Before, a bridge that was late sent a read one bit late: the master got a wrong byte, the bridge
+took the STOP for an acknowledge and sent one more byte, and the master counted a bus error (seen with a QMC5883L
+in continuous mode on an STM32H7, a few times in 20 s).
+
 ### Faults
 
 Things a device does wrong on purpose, to see how the flight controller copes (`DEV_FAULT`, firmware 0.5). Every fault
@@ -133,11 +145,39 @@ that probability, not every n-th time. `0` out of anything switches it off, `of`
 | --- | --- |
 | 0 no answer | The address is not acknowledged, as if the device were not there for this transaction (the dice are rolled for every START that addresses the device, repeated ones too). The memory is not touched. Counted per device, apart from busy NACKs and from addresses nobody is behind. |
 
+### Line hold
+
+A fault of the bus rather than of a device (`HOLD`, firmware 0.14): the bridge pulls SDA, SCL or both low while no
+transaction is running, the way a device that hangs does. Open drain as everywhere: a line is pulled low or let
+go, never driven high.
+
+- **When it begins.** The I2C core takes the request in its idle loop, at a moment both lines are high, so always
+  between two transactions: at once on an idle bus (the response already says "active"), after the STOP of the
+  transaction in flight otherwise (the response says "waiting", `HOLD` without arguments or the trace tells when
+  it began). With a device address it begins after the next transaction in which the bridge answered for that
+  device (where a transaction addresses several devices with repeated STARTs: the last one it answered for). A hold in the middle of a transaction, after a given byte, is **not** implemented.
+- **How long.** 1 ms to 10 s, or until `HOLD` with one zero byte. The stall timeout of a transaction does not
+  apply. `RESET` and `LISTEN` on let go as well.
+- **During it** the I2C core does not follow the bus: nothing is acknowledged, and neither the edge it made itself
+  nor what the master does to get the bus back (clock pulses by hand, START attempts, a peripheral reset) is taken
+  for a transaction. It counts the falling edges of SCL and of SDA; a line the bridge holds itself cannot show what
+  the master does with it, so with SDA held only the SCL pulses are seen (a START cannot exist on such a bus: what
+  a master attempts shows as one more clock pulse) and with SCL held only the SDA edges (a START attempt is one of
+  them). The devices live on meanwhile: measurements end, the PC reads and writes memory and changes settings.
+- **After it** both lines are released and the bus counts as idle once it has been seen idle. For the first 100 µs or so
+  of quiet after that only a real START (SDA falling under a high clock) opens a transaction; a clock that falls
+  with SDA high – the master still clocking the bus free, or the rest of a byte it began against a held clock –
+  is ignored instead of being taken for an address. The first real transaction is answered.
+- **Trace**: one entry where the hold begins and one where it ends, each with its time.
+
+Not simulated: a line stuck in the middle of a byte (a slave that hangs while it sends a 0), and anything that
+needs a line driven high.
+
 ### Limits, and what has not been measured
 
 The logic is tested on the PC (`hosttest`) at 100, 400 and 800 kHz with a simulated master, including clock
-stretching, busy times, faults, measurements, read-to-clear, write-to-clear, register pages and wide registers, listening to another device on the bus, recovery from an abandoned transaction and the atomicity of
-both directions. The firmware
+stretching, busy times, faults, measurements (single and repeating), read-to-clear, write-to-clear, register pages and wide registers, listening to another device on the bus, recovery from an abandoned transaction and the atomicity of
+both directions, and line holds (on an idle bus, asked for during a transaction, until released, with the master clocking the bus by hand, released in the middle of a byte). The firmware
 builds for the ESP32 and the whole engine is linked into RAM.
 
 On real hardware it has run against one master so far, INAV 10 on a MATEKH743 ranging with a simulated VL53L0X.
@@ -170,12 +210,13 @@ Little-endian. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `cmd` .. end o
 | 0x04 | GET_STATS | – | starts u32, unanswered addresses u32 (nobody on the bus acknowledged), stalled transactions u32, dropped trace entries u32, uptime ms u32, flags u8 (bit 0 trace on, bit 1 listen only), device count u8, then per device: addr u8, online u8, seq u32, transactions u32, bytes written u32, bytes read u32, busy NACKs u32, fault NACKs u32 (26 bytes per device; 22 without the last counter before firmware 0.5) |
 | 0x05 | TRACE | on u8 | – |
 | 0x06 | LISTEN | on u8 | – (on: nothing is acknowledged, no line is driven; answered once the bus is idle, so it holds from the next transaction on; firmware 0.10) |
+| 0x07 | HOLD | nothing: only the state. One byte 0: release, or take back a hold that waits. Otherwise lines u8 (bit 0 SDA, bit 1 SCL), duration µs u32 (0 = until released, else 1000 – 10 000 000), optionally device address u8 (begin after the next transaction that device answers) | state u8 (0 idle, 1 waiting for an idle bus, 2 waiting for the device, 3 active), lines u8 of the hold that waits, runs or ran last, levels u8 (bit 0 SDA high, bit 1 SCL high; bit 7: not known), holds begun u32, then of the running or the last hold: time µs u32 (counted in steps of 256 ticks), falling edges of SCL u32, falling edges of SDA u32. Status 9 when a hold is already waiting or active, 2 while listening only. Firmware 0.14 |
 | 0x10 | DEV_ADD | addr u8, kind u8, register address bytes u8, flags u8 (bit 0 auto-increment, bit 1 writes are register/value pairs), memory size u16, timing | memory size u16. The device starts offline, zeroed (SSD1306, SH1106, SH1107: datasheet reset state; their memory size is fixed), fully writable. |
 | 0x11 | DEV_REMOVE | addr u8 | – |
 | 0x12 | DEV_SET_TIMING | addr u8, timing | – |
 | 0x13 | DEV_ONLINE | addr u8, online u8 | – (online restarts the power-on delay) |
 | 0x14 | DEV_READ_CLEAR | addr u8, then per rule: first u16, last u16, target u16, mask u8 (0-4 rules, replaces all) | – (register maps only, firmware 0.3) |
-| 0x15 | DEV_MEASURE | addr u8 alone switches it off; else trigReg u16, trigMask u8, trigValue u8, delayUs u32, clearReg u16, clearMask u8, setReg u16, setMask u8, condReg u16, condMask u8, copyDst u16, copySrc u16, copyLen u8 (≤ 16), optionally flags u8 (bit 0: clear at the start; firmware 0.8) | – (register maps only, firmware 0.3) |
+| 0x15 | DEV_MEASURE | addr u8 alone switches it off; else trigReg u16, trigMask u8, trigValue u8, delayUs u32, clearReg u16, clearMask u8, setReg u16, setMask u8, condReg u16, condMask u8, copyDst u16, copySrc u16, copyLen u8 (≤ 16), optionally flags u8 (bit 0: clear at the start, firmware 0.8; bit 1: repeat, needs delayUs > 0 and not bit 0, firmware 0.13), optionally after the flags overrun mask u8 (firmware 0.13) | – (register maps only, firmware 0.3) |
 | 0x16 | DEV_FAULT | addr u8, fault u8 (0 no answer), count u16, of u16 (count ≤ of; count 0 = off) | – (firmware 0.5) |
 | 0x17 | DEV_WRITE_CLEAR | addr u8, then per rule: reg u16, mask u8, target u16, target mask u8 (0-4 rules, replaces all) | – (register maps only, firmware 0.7) |
 | 0x18 | DEV_PAGING | addr u8 alone switches it off; else page register u8 | – (register maps with a 1-byte register address and at least 256 bytes, firmware 0.7) |
@@ -187,12 +228,17 @@ Little-endian. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `cmd` .. end o
 Timing = `addrStretchUs, writeStretchUs, readStretchUs, busyAfterWriteUs, powerOnUs, sdaDelayNs`, six u32.
 
 Status: 0 OK, 1 unknown command, 2 bad argument, 3 no such device, 4 address taken, 5 no memory / slots,
-6 bus did not go idle, 7 not modified, 8 out of range.
+6 bus did not go idle, 7 not modified, 8 out of range, 9 a line hold is already waiting or active.
+
+Commands that change a device (`DEV_SET_TIMING`, `DEV_ONLINE`, `DEV_FAULT`, `MEM_WRITE`, …) are applied between two
+transactions and answer status 6 when there was no such moment for 1.5 s – while a device stretches the clock for
+longer than that. Ask again until the transaction is over; the app does.
 
 Trace entry: `type << 24 | flags << 16 | data`; type 1 START (data = address byte with R/W, flag bit 0 = acknowledged,
 flag bit 1 = by another device on the bus, not by the bridge; followed by one raw entry with the time in units of
 256 ticks), 2 written byte (flag bit 0 = acknowledged by the device), 3 read byte (flag bit 0 = acknowledged
-by the master), 4 STOP, 5 transaction abandoned.
+by the master), 4 STOP, 5 transaction abandoned, 6 line hold (data = lines, bit 0 SDA, bit 1 SCL; flag bit 0 set where
+it begins, clear where it ends; followed by one raw entry with the time, like a START; firmware 0.14).
 
 Typical session: `HELLO`, `RESET`, per device `DEV_ADD` → `MEM_WRITE` of the write mask and of the reset values →
 (`DEV_PAGING`, `DEV_REG_WIDTH`, `DEV_READ_CLEAR`, `DEV_WRITE_CLEAR`, `DEV_MEASURE`, `DEV_FAULT`) → `DEV_ONLINE`, then `GET_STATS` periodically and `MEM_READ` of the devices whose `seq` changed.
@@ -201,7 +247,7 @@ Typical session: `HELLO`, `RESET`, per device `DEV_ADD` → `MEM_WRITE` of the w
 
 `pio run -e sim` builds the same engine and protocol code for the PC, with a simulated bus and a pretend flight
 controller that looks for an OLED display (writing two columns further right when the status byte says SH1106) and keeps drawing on it, runs a light across a PCF8574 at 0x20 and takes
-measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28, a VL53L0X at 0x29 and an LM75 at 0x48. One device on that bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from, something to listen to. It speaks the UART protocol on stdin / stdout:
+measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28, a VL53L0X at 0x29 and an LM75 at 0x48, and runs a QMC5883L at 0x0D in continuous mode. Like a real driver its master does not start while a line of the bus is low, and when that lasts 10 ms the flight controller clocks the bus by hand (8 pulses, then a START and a STOP) and tries again, so a line hold can be tried without hardware. One device on that bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from, something to listen to. It speaks the UART protocol on stdin / stdout:
 
 ```
 node firmware/host/tcp-bridge.mjs      # serves it on tcp://127.0.0.1:5770

@@ -1,4 +1,4 @@
-import { BRIDGE_PROTOCOL_VERSION, BridgeClient, Cmd, encodeDeviceAdd, encodeFault, encodeFrame, encodeMeasure, encodePaging, encodeReadClear, encodeRegWidth, encodeSetTiming, encodeWriteClear, I2cFault, I2cKind, MemSpace, TraceDecoder, type BridgeInfo, type BridgeStats, type I2cTraceRecord } from '@shared/i2cBridge'
+import { BRIDGE_PROTOCOL_VERSION, BridgeClient, BridgeError, Cmd, decodeHold, encodeDeviceAdd, encodeFault, encodeFrame, encodeHold, encodeMeasure, encodePaging, encodeReadClear, encodeRegWidth, encodeSetTiming, encodeWriteClear, HOLD_RELEASE, I2cFault, I2cKind, MAX_DELAY_US, MemSpace, MIN_HOLD_US, Status, statusText, TraceDecoder, type BridgeHold, type BridgeInfo, type BridgeStats, type I2cHoldLines, type I2cTraceRecord } from '@shared/i2cBridge'
 import {
   buildResetImage,
   buildWriteMask,
@@ -26,12 +26,29 @@ const FAULTS_NEED_FIRMWARE = (firmware: string): string => `Simulated faults nee
 
 const LISTEN_NEEDS_FIRMWARE = (firmware: string): string => `Listening without answering needs bridge firmware 0.10 or newer (this one is ${firmware}). Flash the firmware from the firmware folder.`
 
+const HOLD_NEEDS_FIRMWARE = (firmware: string): string => `Holding a bus line needs bridge firmware 0.14 or newer (this one is ${firmware}). Flash the firmware from the firmware folder.`
+
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
+
+/** A serial port belongs to one program at a time; the system only says "access denied". */
+const linkError = (reason: string): string =>
+  /access (is )?denied|EBUSY|EACCES|resource busy|cannot lock|permission denied/i.test(reason) ? `${reason}. The port is already open in another program: a serial monitor, the INAV Configurator, or another screen of this app.` : reason
+
+/** Records kept for whoever asks later (the MCP server). */
+const LOG_KEEP = 20000
+
+/** A record of the bus log with the time of day the bridge saw it. */
+export interface I2cLogEntry {
+  record: I2cTraceRecord
+  wallMs: number
+}
 
 export interface I2cSimEvents {
   status(status: I2cSimStatus): void
   memory(snapshot: I2cMemorySnapshot): void
   trace(records: I2cTraceRecord[]): void
+  /** The device list was changed from somewhere else than the window (the MCP server). */
+  devices?(devices: I2cDeviceConfig[]): void
 }
 
 /**
@@ -68,6 +85,12 @@ export class I2cSimulator {
   private decoder: TraceDecoder | null = null
   private traceBuffer: I2cTraceRecord[] = []
   private traceTimer: NodeJS.Timeout | null = null
+  private hold: BridgeHold | null = null
+  private log: I2cLogEntry[] = []
+  /** Record ids run on over reconnects, so that "everything after id n" keeps its meaning. */
+  private traceId = 0
+  /** Time of day minus the clock of the bridge, in ms: the smallest value seen, i.e. the record that travelled fastest. */
+  private clockOffsetMs: number | null = null
 
   constructor(private events: I2cSimEvents) {}
 
@@ -83,7 +106,94 @@ export class I2cSimulator {
         return config ? [{ ...d, id: config.id }] : []
       })
     }
-    return { running: true, link: this.linkState, ready: this.ready, error: this.error, bridge: this.bridge, bus, devices }
+    return { running: true, link: this.linkState, ready: this.ready, error: this.error, bridge: this.bridge, bus, devices, hold: this.hold }
+  }
+
+  /** The devices the simulator is asked to have on the bus. */
+  devices(): I2cDeviceConfig[] {
+    return structuredClone(this.wanted)
+  }
+
+  currentSettings(): I2cSimSettings | null {
+    return this.settings
+  }
+
+  /** Resolves once the bridge is configured and simulating; fails with the reason when that takes too long. */
+  async whenReady(timeoutMs: number): Promise<I2cSimStatus> {
+    const began = Date.now()
+    const deadline = began + timeoutMs
+    for (;;) {
+      if (this.ready) return this.status()
+      if (!this.running) throw new Error(this.error ?? 'The simulator is not running')
+      // A port that cannot be opened is tried again and again; a few seconds of that are answer enough.
+      const hopeless = this.linkState === 'reconnecting' && this.error !== null && Date.now() - began > 2500
+      if (hopeless || Date.now() > deadline) throw new Error(this.error ?? 'The bridge did not answer in time')
+      await new Promise((r) => setTimeout(r, 50))
+    }
+  }
+
+  /**
+   * Like setDevices(), for callers outside the window: tells the window, waits until the bridge has the
+   * devices and fails when it does not take them.
+   */
+  async applyDevices(devices: I2cDeviceConfig[]): Promise<I2cSimStatus> {
+    const problem = validateDevices(devices)
+    if (problem) throw new Error(problem)
+    this.wanted = devices
+    this.events.devices?.(structuredClone(devices))
+    const client = this.client
+    if (!this.ready || !client) return this.status()
+    const run = this.syncing.then(() => (client === this.client ? this.sync(client) : undefined))
+    this.syncing = run.catch((e) => {
+      this.error = errText(e)
+      this.events.status(this.status())
+    })
+    await run
+    return this.status()
+  }
+
+  /**
+   * Pulls bus lines low, as a device that hangs does: for `durationUs`, or with 0 until releaseHold(). It begins
+   * when the bus is idle, so between two transactions; with `afterDeviceId` after the next transaction that
+   * device answers. Bridge firmware 0.14.
+   */
+  async holdLines(lines: I2cHoldLines, durationUs: number, afterDeviceId?: string): Promise<I2cSimStatus> {
+    const client = this.client
+    if (!client || !this.bridge || !this.ready) throw new Error('The simulator is not connected to the bridge')
+    if (this.bridge.firmwareMinor < 14) throw new Error(HOLD_NEEDS_FIRMWARE(this.bridge.firmware))
+    if (this.stats?.listenOnly) throw new Error('A bridge that only listens never drives a line. Switch "Listen only" off first.')
+    if (!Number.isFinite(durationUs) || (durationUs !== 0 && (durationUs < MIN_HOLD_US || durationUs > MAX_DELAY_US))) throw new Error('A line is held for 1 ms to 10 s, or until it is released')
+    const after = afterDeviceId === undefined ? undefined : this.applied.get(afterDeviceId)
+    if (afterDeviceId !== undefined && !after) throw new Error('The device is not on the simulated bus')
+    this.hold = decodeHold((await client.request(Cmd.HOLD, encodeHold(lines, durationUs, after?.address))).data)
+    const status = this.status()
+    this.events.status(status)
+    return status
+  }
+
+  /** Lets go of the held lines, or takes back a hold that has not begun. */
+  async releaseHold(): Promise<I2cSimStatus> {
+    const client = this.client
+    if (!client || !this.bridge || !this.ready) throw new Error('The simulator is not connected to the bridge')
+    if (this.bridge.firmwareMinor < 14) throw new Error(HOLD_NEEDS_FIRMWARE(this.bridge.firmware))
+    this.hold = decodeHold((await client.request(Cmd.HOLD, HOLD_RELEASE)).data)
+    const status = this.status()
+    this.events.status(status)
+    return status
+  }
+
+  /** Records of the bus log with an id above `afterId`, oldest first, at most `limit`. */
+  busLog(afterId = 0, limit = 500): { entries: I2cLogEntry[]; lastId: number; more: boolean } {
+    const all = this.log
+    let from = all.length
+    while (from > 0 && all[from - 1].record.id > afterId) from--
+    const entries = all.slice(from, from + limit)
+    return { entries, lastId: entries.length ? entries[entries.length - 1].record.id : Math.max(afterId, 0), more: from + limit < all.length }
+  }
+
+  /** Id of the newest record of the bus log; 0 when there is none. */
+  lastLogId(): number {
+    return this.traceId
   }
 
   start(settings: I2cSimSettings, devices: I2cDeviceConfig[]): I2cSimStatus {
@@ -191,6 +301,8 @@ export class I2cSimulator {
     this.pollTimer = this.traceTimer = null
     this.traceBuffer = []
     this.polling = false
+    this.hold = null
+    this.clockOffsetMs = null
   }
 
   private open(): void {
@@ -220,7 +332,7 @@ export class I2cSimulator {
         const wasOpen = this.linkState === 'open'
         this.dropSession()
         this.linkState = 'reconnecting'
-        if (reason) this.error = reason
+        if (reason) this.error = linkError(reason)
         else if (wasOpen) this.error = 'Connection to the bridge closed'
         this.events.status(this.status())
         this.reconnectTimer = setTimeout(() => this.open(), RECONNECT_MS)
@@ -291,7 +403,7 @@ export class I2cSimulator {
     for (const [id, old] of [...this.applied]) {
       const next = wanted.find((d) => d.id === id)
       if (wantedIds.has(id) && next && next.address === old.address && next.type === old.type) continue
-      await client.request(Cmd.DEV_REMOVE, Uint8Array.of(old.address))
+      await this.betweenTransactions(client, Cmd.DEV_REMOVE, Uint8Array.of(old.address))
       this.applied.delete(id)
       this.lastSeq.delete(old.address)
     }
@@ -300,9 +412,9 @@ export class I2cSimulator {
       if (!old) {
         await this.addDevice(client, d)
       } else {
-        if (JSON.stringify(old.timing) !== JSON.stringify(d.timing)) await client.request(Cmd.DEV_SET_TIMING, encodeSetTiming(d.address, d.timing))
+        if (JSON.stringify(old.timing) !== JSON.stringify(d.timing)) await this.betweenTransactions(client, Cmd.DEV_SET_TIMING, encodeSetTiming(d.address, d.timing))
         if (JSON.stringify(deviceFaults(old)) !== JSON.stringify(deviceFaults(d))) await this.sendFaults(client, d)
-        if (old.online !== d.online) await client.request(Cmd.DEV_ONLINE, Uint8Array.of(d.address, d.online ? 1 : 0))
+        if (old.online !== d.online) await this.betweenTransactions(client, Cmd.DEV_ONLINE, Uint8Array.of(d.address, d.online ? 1 : 0))
         // New conditions: look at the device memory again, its behaviour may have something to do.
         if (JSON.stringify([old.params, old.generators]) !== JSON.stringify([d.params, d.generators])) this.lastSeq.delete(d.address)
       }
@@ -317,7 +429,21 @@ export class I2cSimulator {
       if (noAnswer.count === 0) return
       throw new Error(FAULTS_NEED_FIRMWARE(this.bridge.firmware))
     }
-    await client.request(Cmd.DEV_FAULT, encodeFault(d.address, I2cFault.NO_ANSWER, noAnswer.count, noAnswer.of))
+    await this.betweenTransactions(client, Cmd.DEV_FAULT, encodeFault(d.address, I2cFault.NO_ANSWER, noAnswer.count, noAnswer.of))
+  }
+
+  /**
+   * A change the bridge makes between two transactions. While a device stretches the clock there is no such
+   * moment for as long as the stretch lasts (up to 10 s), and the bridge answers "the bus did not go idle":
+   * this keeps asking until the transaction is over. That is what setting a stretch back to 0 runs into.
+   */
+  private async betweenTransactions(client: BridgeClient, cmd: number, payload: Uint8Array): Promise<void> {
+    const deadline = Date.now() + MAX_DELAY_US / 1000 + 5000
+    for (;;) {
+      const r = await client.raw(cmd, payload)
+      if (r.status === Status.OK) return
+      if (r.status !== Status.BUSY || Date.now() > deadline || client !== this.client) throw new BridgeError(`Bridge: ${statusText(r.status)}`, r.status)
+    }
   }
 
   private async addDevice(client: BridgeClient, d: I2cDeviceConfig): Promise<void> {
@@ -331,6 +457,7 @@ export class I2cSimulator {
     if ((type.pageRegister !== undefined || type.writeClear) && bridge.firmwareMinor < 7) throw new Error(`${type.name} needs bridge firmware 0.7 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     if (type.measure?.clearAtStart && bridge.firmwareMinor < 8) throw new Error(`${type.name} needs bridge firmware 0.8 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     if (type.registerBytes && type.registerBytes > 1 && bridge.firmwareMinor < 9) throw new Error(`${type.name} needs bridge firmware 0.9 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
+    if ((type.measure?.repeat || type.measure?.overrunMask) && bridge.firmwareMinor < 13) throw new Error(`${type.name} needs bridge firmware 0.13 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     const faulty = deviceFaults(d).noAnswer.count > 0
     if (faulty && bridge.firmwareMinor < 5) throw new Error(FAULTS_NEED_FIRMWARE(bridge.firmware))
     const added = await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: d.address, kind: type.kind, regAddrBytes: type.regAddrBytes, autoIncrement: type.autoIncrement, writePairs: type.writePairs, memSize: type.memSize, timing: d.timing }))
@@ -370,6 +497,10 @@ export class I2cSimulator {
       const stats = await client.stats()
       if (gen !== this.generation || client !== this.client) return
       this.stats = stats
+      if (this.bridge && this.bridge.firmwareMinor >= 14) {
+        this.hold = await client.hold()
+        if (gen !== this.generation || client !== this.client) return
+      }
       for (const d of stats.devices) {
         const config = [...this.applied.values()].find((c) => c.address === d.address)
         const type = config && deviceType(config.type)
@@ -422,6 +553,13 @@ export class I2cSimulator {
 
   private pushTrace(records: I2cTraceRecord[]): void {
     if (!records.length) return
+    const offset = Date.now() - records[records.length - 1].timeUs / 1000
+    if (this.clockOffsetMs === null || offset < this.clockOffsetMs) this.clockOffsetMs = offset
+    for (const record of records) {
+      record.id = ++this.traceId
+      this.log.push({ record, wallMs: this.clockOffsetMs + record.timeUs / 1000 })
+    }
+    if (this.log.length > LOG_KEEP) this.log.splice(0, this.log.length - LOG_KEEP)
     this.traceBuffer.push(...records)
     if (this.traceTimer) return
     this.traceTimer = setTimeout(() => {

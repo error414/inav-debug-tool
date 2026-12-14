@@ -10,6 +10,8 @@ import { encodeMsp, parseHex, toHex } from '@shared/msp'
 import type { McpSettings, McpStatus, SessionConfig, WireEntry } from '@shared/types'
 import type { Capture } from './capture'
 import { getDefs, type DefsContext } from './definitions'
+import { I2C_INSTRUCTIONS, I2cRemote, registerI2cReadTools, registerI2cWriteTools } from './i2cRemote'
+import type { I2cSimulator } from './i2cSim'
 import type { ProxySession } from './proxy'
 
 const PATH = '/mcp'
@@ -116,6 +118,8 @@ const messageRef = z.union([z.string(), z.number().int()]).describe('Message nam
 export interface McpDeps {
   session: ProxySession
   capture: Capture
+  /** The I2C device simulator; its tools (i2c_*) are offered when it is given. */
+  i2c?: I2cSimulator
 }
 
 /** MCP server (Streamable HTTP on localhost) that lets an AI agent inspect the capture and send MSP. */
@@ -218,7 +222,8 @@ export class McpHost {
 
   private createServer(): McpServer {
     const { session, capture } = this.deps
-    const server = new McpServer({ name: 'inav-debug-tool', version: '0.1.0' }, { instructions: INSTRUCTIONS })
+    const server = new McpServer({ name: 'inav-debug-tool', version: '0.1.0' }, { instructions: this.deps.i2c ? `${INSTRUCTIONS}\n\n${I2C_INSTRUCTIONS}` : INSTRUCTIONS })
+    const i2c = this.deps.i2c ? new I2cRemote(this.deps.i2c) : null
     /** Turns thrown errors into tool errors the model can read and react to. */
     const guard = <A>(fn: (args: A) => Promise<ToolResult> | ToolResult) => async (args: A): Promise<ToolResult> => {
       try {
@@ -408,6 +413,8 @@ export class McpHost {
       guard(async () => ok((await SerialPort.list()).map((p) => ({ path: p.path, description: (p as { friendlyName?: string }).friendlyName ?? p.manufacturer ?? null }))))
     )
 
+    if (i2c) registerI2cReadTools(server, i2c, guard)
+
     if (!this.settings.allowWrite) return server
 
     server.registerTool(
@@ -535,6 +542,8 @@ export class McpHost {
         return ok({ session_running: false })
       })
     )
+
+    if (i2c) registerI2cWriteTools(server, i2c, guard)
 
     return server
   }
