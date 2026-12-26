@@ -7,7 +7,7 @@ A desktop toolbox for debugging INAV. On startup you pick a mode:
 - **Debug log** – a standalone view of the firmware log (`MSP_DEBUGMSG`) with a single connection to the flight controller,
   an equivalent of `dbg-tool`.
 - **Device simulator** – simulates a peripheral connected to the flight controller: an **ADS-B receiver** on a UART,
-  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280 barometer, an IST8310 or QMC5883L compass, an MS4525DO airspeed sensor, a VL53L0X laser rangefinder, an LM75 temperature sensor) through an ESP32 bridge.
+  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280 barometer, an IST8310 or QMC5883L compass, an MS4525DO airspeed sensor, a VL53L0X laser rangefinder, an LM75 temperature sensor, a TeraRanger Evo rangefinder) through an ESP32 bridge.
 
 ```
 INAV Configurator  ──TCP/UDP──►  MSP pass-through  ──COM port──►  Flight controller
@@ -79,6 +79,12 @@ devices to be, mirrors their memory and can change it at any time.
 
 Reads and writes are atomic in both directions: a memory write from the app is applied between two bus transactions,
 and the app always receives the device memory as it was between two transactions, never half of an update.
+
+Use bridge firmware 0.16 or newer for a display together with sensors that measure on their own (BMP280, QMC5883L,
+IST8310, VL53L0X) at 400 kHz: up to 0.15 the bridge now and then read the address of a display write one bit late
+when two measurements ended at the same moment (unanswered reads from 0x78 and 0x7F in the **Bus** log, a few I2C
+errors a second on the flight controller, a garbled picture). Nothing changes in the protocol or in what the
+devices do; the details are in [`firmware/README.md`](firmware/README.md), "Limits, and what has not been measured".
 
 **Listen only** (bridge firmware 0.10) turns the bridge into a passive sniffer: it answers for none of the devices
 and never touches the bus. Wired in parallel to a real sensor on the flight controller's bus (SDA, SCL, GND), it shows
@@ -176,6 +182,18 @@ registers behind a one-byte pointer, which the bridge does itself (firmware 0.9:
 temperature sensor on targets built with `USE_TEMPERATURE_LM75`. Written from the INAV driver and general knowledge of
 the part, not checked against the datasheet. The OS output and the 100 ms conversion time are not simulated.
 
+**TeraRanger Evo** (address 0x31): Terabee's single point distance sensor (Evo 60m, 40m, 15m, 3m) on the I2C / UART
+backboard. The flight controller writes a command byte and reads the answer: `0x00` (trigger reading) gives the latest
+distance in millimetres, MSB first, with a CRC8; `0x01` (who am I) gives 0xA1. Set the distance of the target, the
+minimum and maximum distance of the version and whether the sensor can measure at all: a target that is too close
+reads 0x0000, one too far away 0xFFFF, and a sensor unable to measure 0x0001. A command byte is a register address
+with three bytes behind it, which the bridge does itself (firmware 0.9: wide registers). Written from the user manual
+only (Terabee 2021, chapter 4.3), not from any driver. The manual does not name the CRC8 polynomial; 0x07 with initial
+value 0 is the only one that gives the checksums of the two UART frames it prints. It leaves open what the checksum of
+an I2C answer covers (taken as the two distance bytes), what follows 0xA1, and the limits and measuring rates of the
+versions (the maximum is 60 m by default, the minimum of 0.5 m an example). A new address sent with `0xA2` is shown
+but not taken over, and the 500 µs between trigger and read are not enforced.
+
 **Bus log** lists every transaction the bridge sees, including addresses nobody answers – useful for finding out
 what the flight controller is looking for.
 
@@ -203,7 +221,7 @@ that does more than hold memory gets a `behaviour` function (see `src/shared/bmp
 device memory whenever the flight controller has changed it, and applies the memory writes it returns. What must
 happen on time is left to the bridge: `measure` (a register write starts a measurement that ends after a set time
 with a result, a mode change and a ready bit) and `readClear` (status bits a read clears), see `src/shared/ist8310.ts`; `writeClear` (status bits a register write
-clears) and `pageRegister` (a register that selects one of several pages of registers), see `src/shared/vl53l0x.ts`; `registerBytes` (several bytes behind every register address), see `src/shared/lm75.ts`; a `measure` with `repeat` and `overrunMask` (a sensor that measures on its own
+clears) and `pageRegister` (a register that selects one of several pages of registers), see `src/shared/vl53l0x.ts`; `registerBytes` (several bytes behind every register address), see `src/shared/lm75.ts`, also for a sensor that takes a command byte and answers in the next read, see `src/shared/terarangerEvo.ts`; a `measure` with `repeat` and `overrunMask` (a sensor that measures on its own
 in a continuous mode and flags results nobody read), see `src/shared/qmc5883l.ts`.
 
 ### UDP and INAV Configurator on the same computer
@@ -298,7 +316,7 @@ in the top bar; the app remembers it across restarts.
 | `src/renderer/src/adsb/` | simulator UI: map (Leaflet), aircraft list, form |
 | `firmware/` | ESP32 firmware of the I2C bridge (PlatformIO), its tests and PC build |
 | `src/shared/i2cBridge.ts` | UART protocol of the bridge: framing, payloads, request / response client, bus trace decoder |
-| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/ist8310.ts`, `src/shared/qmc5883l.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/lm75.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, IST8310, QMC5883L, MS4525DO, VL53L0X and LM75 models |
+| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/ist8310.ts`, `src/shared/qmc5883l.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/lm75.ts`, `src/shared/terarangerEvo.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, IST8310, QMC5883L, MS4525DO, VL53L0X, LM75 and TeraRanger Evo models |
 | `src/main/i2cSim.ts` | I2C simulator: configures the bridge, mirrors device memory, passes on memory writes |
 | `src/renderer/src/i2c/` | I2C simulator UI: device list, virtual display, I/O expander pins, sensor conditions and registers, timing, bus log |
 | `src/renderer/src/components/` | UI (Material Design 3) |

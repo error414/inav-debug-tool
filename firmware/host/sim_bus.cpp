@@ -15,6 +15,22 @@ Result SimBus::transfer(const Transfer& t) {
   return job->r;
 }
 
+std::vector<Result> SimBus::transferAll(const std::vector<Transfer>& all) {
+  std::vector<std::shared_ptr<Job>> jobs;
+  for (const Transfer& t : all) {
+    jobs.push_back(std::make_shared<Job>());
+    jobs.back()->t = t;
+  }
+  std::vector<Result> results;
+  if (jobs.empty()) return results;
+  std::unique_lock<std::mutex> lock(mutex_);
+  for (const auto& job : jobs) queue_.push_back(job);
+  hasQueued_.store(true);
+  cv_.wait(lock, [&] { return jobs.back()->finished || !alive_.load(); });
+  for (const auto& job : jobs) results.push_back(job->r);
+  return results;
+}
+
 void SimBus::setPeer(uint8_t addr, Peer peer) {
   std::lock_guard<std::mutex> lock(mutex_);
   peers_[addr] = std::move(peer);
@@ -135,9 +151,18 @@ void SimBus::begin(std::shared_ptr<Job> job) {
   const uint32_t period = (uint32_t)(1000000ull * hal::TICKS_PER_US / job->t.hz);
   tLow_ = period - period / 2;
   tHigh_ = period / 2;
+  tStartHold_ = job->t.startHoldTicks ? job->t.startHoldTicks : tHigh_;
   clocks_ = 0;
   job->r.ok = true;
   job->r.attempts = 1;
+  if (job->t.preWaitTicks) {
+    push(MOp::WAIT, job->t.preWaitTicks);
+    call([this] { beginTransfer(); });
+  } else beginTransfer();
+}
+
+void SimBus::beginTransfer() {
+  const std::shared_ptr<Job> job = job_;
   job->r.startTick = tick_.load();
   if (job->t.unstickClocks) {
     for (uint32_t i = 0; i < job->t.unstickClocks; i++) {
@@ -180,7 +205,7 @@ void SimBus::startCondition(bool repeated) {
     push(MOp::WAIT, tHigh_);
   }
   push(MOp::SET_SDA, 0);
-  push(MOp::WAIT, tHigh_);
+  push(MOp::WAIT, tStartHold_);
   push(MOp::SET_SCL, 0);
   push(MOp::WAIT, tLow_ / 2);
 }
@@ -312,10 +337,29 @@ void SimBus::finish() {
 
 namespace hal {
 
+namespace {
+// Engine thread only, except the maximum, which a test takes.
+uint64_t lastSample = 0;
+bool lastSampleIdle = false;
+std::atomic<uint32_t> idleGap{0};
+uint32_t workLeft = 0;
+}  // namespace
+
 uint32_t read() {
   sim::bus.advance(2);
-  return sim::bus.lines();
+  const uint64_t t = sim::bus.ticks();
+  const uint32_t l = sim::bus.lines();
+  if (lastSampleIdle && t - lastSample > idleGap.load(std::memory_order_relaxed)) idleGap.store((uint32_t)(t - lastSample), std::memory_order_relaxed);
+  lastSample = t;
+  lastSampleIdle = l == (SCL | SDA) && sim::bus.slaveSda_ && sim::bus.slaveScl_;
+  return l;
 }
+void work(uint32_t instructions) {
+  workLeft += instructions;
+  sim::bus.advance(workLeft / WORK_PER_TICK);
+  workLeft %= WORK_PER_TICK;
+}
+uint32_t takeIdleGap() { return idleGap.exchange(0); }
 void sdaLow() {
   sim::bus.advance(1);
   sim::bus.slaveSda_ = false;

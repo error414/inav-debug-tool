@@ -7,6 +7,9 @@
 //   sclLow/sclRelease   open-drain SCL (clock stretching)
 //   now()               free-running tick counter (wraps), TICKS_PER_US ticks per microsecond
 //   TIMEOUT_ITERS       polling iterations after which a stalled transaction is abandoned
+//   work(n)             the engine has just spent about n CPU instructions on something else than the bus. Nothing
+//                       on the ESP32; the PC build lets simulated time pass for it, so that its tests see how long
+//                       the engine does not look at the bus (the numbers are instruction counts of the ESP32 build)
 //   alive()             false makes Engine::run() return (host only)
 #pragma once
 #include <stdint.h>
@@ -49,6 +52,7 @@ ENGINE_INLINE void sclLow() { REG_WRITE(GPIO_OUT_W1TC_REG, SCL); }
 ENGINE_INLINE void sclRelease() { REG_WRITE(GPIO_OUT_W1TS_REG, SCL); }
 ENGINE_INLINE uint32_t now() { return XTHAL_GET_CCOUNT(); }
 ENGINE_INLINE bool alive() { return true; }
+ENGINE_INLINE void work(uint32_t) {}
 
 }  // namespace hal
 

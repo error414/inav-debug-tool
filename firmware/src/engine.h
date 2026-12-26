@@ -136,7 +136,16 @@ class Engine {
 
   void transaction();
   void hold();
-  void measureDue(uint64_t now);
+  void measureScan(uint64_t now);
+  void endStep();
+  void endBegin(Device* d, uint64_t now) {
+    ending_ = d;
+    endNow_ = now;
+    endStage_ = END_BEGIN;
+  }
+  void endAll() {
+    while (ending_) endStep();
+  }
   void serviceOp();
   Ev recvByte(uint8_t& out);
   Ev recvAck(bool& acked);
@@ -154,10 +163,21 @@ class Engine {
   std::atomic<uint32_t> opState_{IDLE};
   Op* volatile op_ = nullptr;
   // Devices with a measurement running, so that it also ends while nobody talks to them. A device that does not
-  // fit here still finishes: the next time it is addressed.
-  static constexpr uint32_t MAX_MEASURING = 4;
+  // fit here still finishes: the next time it answers to its address.
+  static constexpr uint32_t MAX_MEASURING = 4;  // a power of two
   Device* measuring_[MAX_MEASURING] = {};
   uint32_t measuringCount_ = 0;
+  uint32_t scan_ = 0;  // the entry of measuring_ that is looked at next
+  // The end of a measurement the I2C core is in the middle of (firmware 0.16), see endStep(): its device, the
+  // step that comes next, how much of the result is copied, and what the first step found out.
+  enum : uint8_t { END_BEGIN, END_COPY, END_SET, END_DONE };
+  static constexpr uint32_t END_CHUNK = 4;  // bytes of the result copied in one step
+  Device* ending_ = nullptr;
+  uint8_t endStage_ = END_BEGIN;
+  uint8_t endPos_ = 0;
+  bool endOver_ = false;
+  bool endAgain_ = false;
+  uint64_t endNow_ = 0;
   uint64_t t64_ = 0;
   uint32_t rng_ = 0x9E3779B9;  // xorshift32 behind the simulated faults
   uint32_t last32_ = 0;

@@ -5,8 +5,8 @@
 // The pretend flight controller looks for an OLED display at 0x3C / 0x3D, initialises it and keeps drawing; like
 // INAV it takes the controller for an SH1106 by the status byte and then writes two columns further right;
 // it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28
-// and a VL53L0X at 0x29 when they are there, reads the temperature of an LM75 at 0x48 and runs a QMC5883L at 0x0D
-// in continuous mode.
+// and a VL53L0X at 0x29 when they are there, reads the temperature of an LM75 at 0x48, the distance of a TeraRanger
+// Evo at 0x31 and runs a QMC5883L at 0x0D in continuous mode.
 // One device on the bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from,
 // so that there is something to listen to.
 // When a line of the bus is held low (the line hold of the bridge) it does what INAV does once its starts have been
@@ -175,6 +175,15 @@ static void flightController() {
       }
       // A temperature sensor, if there is one: the two bytes of its temperature register, as INAV reads an LM75.
       bus.read(0x48, {0x00}, 2);
+      // Another rangefinder, if there is one, driven the way the manual of the TeraRanger Evo describes: WHO_AM_I
+      // answers 0xA1; then TRIGGER READING, a wait of 500 us and a read of the distance word with its CRC8.
+      if (bus.write(0x31, {0x01}).ok) {
+        const sim::Result who = bus.read(0x31, {}, 1);
+        if (who.ok && who.data[0] == 0xA1 && bus.write(0x31, {0x00}).ok) {
+          std::this_thread::sleep_for(500us);
+          bus.read(0x31, {}, 3);
+        }
+      }
       // Another compass, if there is one, driven the way INAV drives a QMC5883L: soft reset, then continuous mode
       // at 200 Hz in the 8 G range; from then on the status, and the data when it says they are new.
       {

@@ -51,6 +51,13 @@ The I2C core is the only one that writes device memory, and it never waits for t
 - The bus trace goes through a single-producer single-consumer ring; when the UART is too slow, entries are dropped
   and counted, the bus is never slowed down.
 
+Nothing on the I2C core runs in an interrupt or on a timer: whatever the bridge does by itself (a measurement that
+ends, a write of the PC) is done by that same loop. While the bus is idle it therefore does only short pieces
+between two samples of the lines, a few dozen instructions each (firmware 0.16): a START it does not see in time
+cannot be made up for, since the master raises the clock for the first address bit as little as 1.9 µs later
+(400 kHz). Work that takes longer waits for a place where the bridge holds the clock, the acknowledge of an
+address it answers.
+
 A transaction is everything from START to STOP. Unknown addresses are not acknowledged. If the bus stalls in the
 middle of a transaction (flight controller reset), the bridge releases both lines after a few hundred milliseconds.
 A line hold (see "Line hold") is not a transaction and has no such limit.
@@ -111,7 +118,9 @@ A register map can also do things a sensor does on its own, at the right moment 
   when the result before was not taken, i.e. the `setMask` bits were still set or more than one measurement was due.
   That is decided before the copy, so the copy may run over `setReg` and bring flags of its own. The end is exact for the
   master: a transaction addressed to the device after the delay always sees the result. For the PC it shows within
-  about 50 µs while the bus is idle.
+  about 50 µs while the bus is idle. The end is carried out in short steps between two samples of the bus, with the
+  memory of the device locked for the PC meanwhile; a transaction that begins in the middle of it finds it finished
+  under the acknowledge of the first address the bridge answers (firmware 0.16).
 
 ### Timing
 
@@ -177,7 +186,7 @@ needs a line driven high.
 
 The logic is tested on the PC (`hosttest`) at 100, 400 and 800 kHz with a simulated master, including clock
 stretching, busy times, faults, measurements (single and repeating), read-to-clear, write-to-clear, register pages and wide registers, listening to another device on the bus, recovery from an abandoned transaction and the atomicity of
-both directions, and line holds (on an idle bus, asked for during a transaction, until released, with the master clocking the bus by hand, released in the middle of a byte). The firmware
+both directions, measurements that end under an unbroken stream of display writes, and line holds (on an idle bus, asked for during a transaction, until released, with the master clocking the bus by hand, released in the middle of a byte). The firmware
 builds for the ESP32 and the whole engine is linked into RAM.
 
 On real hardware it has run against one master so far, INAV 10 on a MATEKH743 ranging with a simulated VL53L0X.
@@ -187,6 +196,21 @@ of the clock. The flight controller counted about 40 I2C errors in 30 s, most of
 ranging, and reported the sensor as failed for a moment each time. Since firmware 0.12 the acknowledge comes first
 and the work is done under the ninth clock (`ackBegin` / `ackEnd` in `src/engine.cpp`); the same setup then ran
 without a single error. A byte the bridge sends is likewise put on the line before the byte before it is traced.
+
+The same master with an SSD1306 (the INAV dashboard, an unbroken stream of short writes), a BMP280 and a QMC5883L
+at 400 kHz counted about 5 I2C errors a second up to firmware 0.15, and the bus trace showed pairs of unanswered
+reads from 0x78 and 0x7F between the display writes. With the bus hardly ever idle the measurements of the two
+sensors came due together, the idle loop ended both in one go (about 370 instructions in the ESP32 build, some
+2.5 µs) and returned to the bus after the first clock edge of an address: it took the first address bit for the
+START and read `0x78` (0x3C, write) one bit late as `0xF1`, an address nobody has; the flight controller then
+clocked the bus free, which the bridge read as `0xFF`. With one of the two sensors alone, or at 100 kHz, the loop
+was back in time. Since firmware 0.16 the idle loop does one short step between two samples (see "How it works").
+The PC build knows nothing about the speed of the ESP32, so the engine tells it how many instructions each of
+those pieces is (`hal::work()`, counted in the disassembly, at an assumed 1.5 CPU cycles each) and the test
+`testBusyBus` checks two things under such a stream with a master whose START is as short as the bus speed allows:
+every address is read as sent and acknowledged, and the engine is never away from an idle bus for more than 1 µs
+(0.5 µs now, 2.5 µs before; with the engine of firmware 0.15 addresses are lost in that test at 400 and 800 kHz
+and none at 100 kHz, as on the hardware). The instruction counts are real, the time they take is an estimate: **not yet confirmed on hardware**.
 
 **Still not measured**: the reaction time of the polling loop (expected around 0.1-0.2 µs per sample at 240 MHz)
 and with it the highest bus speed, for which a logic analyser is needed. Treat 800 kHz as an experiment.
@@ -247,7 +271,7 @@ Typical session: `HELLO`, `RESET`, per device `DEV_ADD` → `MEM_WRITE` of the w
 
 `pio run -e sim` builds the same engine and protocol code for the PC, with a simulated bus and a pretend flight
 controller that looks for an OLED display (writing two columns further right when the status byte says SH1106) and keeps drawing on it, runs a light across a PCF8574 at 0x20 and takes
-measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28, a VL53L0X at 0x29 and an LM75 at 0x48, and runs a QMC5883L at 0x0D in continuous mode. Like a real driver its master does not start while a line of the bus is low, and when that lasts 10 ms the flight controller clocks the bus by hand (8 pulses, then a START and a STOP) and tries again, so a line hold can be tried without hardware. One device on that bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from, something to listen to. It speaks the UART protocol on stdin / stdout:
+measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28, a VL53L0X at 0x29, an LM75 at 0x48 and a TeraRanger Evo at 0x31 (who am I, then trigger and a read of three bytes), and runs a QMC5883L at 0x0D in continuous mode. Like a real driver its master does not start while a line of the bus is low, and when that lasts 10 ms the flight controller clocks the bus by hand (8 pulses, then a START and a STOP) and tries again, so a line hold can be tried without hardware. One device on that bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from, something to listen to. It speaks the UART protocol on stdin / stdout:
 
 ```
 node firmware/host/tcp-bridge.mjs      # serves it on tcp://127.0.0.1:5770

@@ -24,6 +24,7 @@ import {
 } from '@shared/i2cDevices'
 import { pressureAltitudeM } from '@shared/bmp280'
 import { airspeedMs } from '@shared/ms4525'
+import { evoDistanceRaw, evoReadingText } from '@shared/terarangerEvo'
 import { decodeOledState } from '@shared/ssd1306'
 import type { McpSettings, McpStatus, PortInfo } from '@shared/types'
 import { LeaveDialog } from '../components/LeaveDialog'
@@ -260,6 +261,7 @@ function conditionsNote(device: I2cDeviceConfig, live: boolean): string | undefi
     const cm = Math.floor(Math.round(p.distanceMm ?? 0) / 10)
     return `INAV works in whole centimetres and takes 250 cm and more as out of range: this distance is ${cm < 250 ? `${cm} cm` : 'out of range'} for it.`
   }
+  if (device.type === 'teraranger_evo') return `With these conditions the sensor reports: ${evoReadingText(evoDistanceRaw(p))}.`
   return undefined
 }
 

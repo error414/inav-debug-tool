@@ -512,26 +512,6 @@ ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
   return true;
 }
 
-/**
- * The end of a measurement. The caller holds the sequence lock. `missed`: more than one measurement was due.
- * True when the next one is to start (see Measure::repeat).
- */
-ENGINE_INLINE bool measureFinish(Device* d, bool missed) {
-  const Measure& ms = d->measure;
-  if (!ms.enabled) return false;  // switched off meanwhile
-  if (!ms.clearAtStart) {
-    if ((d->mem[ms.trigReg] & ms.trigMask) != ms.trigValue) return false;  // called off meanwhile
-    d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
-  }
-  const bool unread = ms.setMask && (d->mem[ms.setReg] & ms.setMask) == ms.setMask;
-  for (uint32_t i = 0; i < ms.copyLen; i++) d->mem[ms.copyDst + i] = d->mem[ms.copySrc + i];
-  if (!ms.condMask || (d->mem[ms.condReg] & ms.condMask)) {
-    d->mem[ms.setReg] |= ms.setMask;
-    if (unread || missed) d->mem[ms.setReg] |= ms.overMask;
-  }
-  return ms.repeat;
-}
-
 /** True when the next byte the master reads is going to change `mem` (so the sequence lock must be taken). */
 ENGINE_INLINE bool modelReadTouchesMem(const Device* d) {
   if (d->kind != KIND_REGMAP || !d->readClear.count) return false;

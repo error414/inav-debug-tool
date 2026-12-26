@@ -62,12 +62,21 @@ struct Transfer {
    * It does not wait for a line somebody else holds. `ok` says whether both lines were high in the end.
    */
   uint32_t unstickClocks = 0;
+  /** The master waits this long before it does anything (transferAll: the distance to the transfer before). */
+  uint32_t preWaitTicks = 0;
+  /** > 0: time from the START condition to the falling clock, t(HD;STA). 0: half a clock period. */
+  uint32_t startHoldTicks = 0;
 };
 
 class SimBus {
  public:
   /** Blocks until the simulated master has finished the transfer. */
   Result transfer(const Transfer& t);
+  /**
+   * Several transfers, one right after the other, the way a flight controller works through its queue: the next
+   * one begins in the tick the one before ends (plus its preWaitTicks), whatever the PC's scheduler does.
+   */
+  std::vector<Result> transferAll(const std::vector<Transfer>& all);
   Result write(uint8_t addr, std::vector<uint8_t> bytes, uint32_t hz = 400000);
   /** Write `prefix` (register pointer), repeated START, read `len` bytes. An empty prefix is a plain read. */
   Result read(uint8_t addr, std::vector<uint8_t> prefix, uint32_t len, uint32_t hz = 400000);
@@ -106,6 +115,7 @@ class SimBus {
 
   void step();
   void begin(std::shared_ptr<Job> job);
+  void beginTransfer();
   void startCondition(bool repeated);
   void stopCondition();
   void clockByte(uint8_t out, bool isRead, bool masterAck, std::function<void(uint8_t, bool)> done, bool peer = false);
@@ -120,7 +130,7 @@ class SimBus {
 
   std::deque<MOp> ops_;
   uint32_t wait_ = 0;
-  uint32_t tLow_ = 0, tHigh_ = 0;
+  uint32_t tLow_ = 0, tHigh_ = 0, tStartHold_ = 0;
   uint32_t clocks_ = 0;
   uint32_t shift_ = 0;
   std::shared_ptr<Job> job_;

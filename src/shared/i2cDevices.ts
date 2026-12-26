@@ -5,6 +5,7 @@ import { describeQmc5883l, QMC5883L_MEASURE, QMC5883L_MEM_SIZE, QMC5883L_READ_CL
 import { describeMs4525, MS4525_MEM_SIZE, ms4525Behaviour } from './ms4525'
 import { describeVl53l0x, VL53L0X_MAX_RANGE_MM, VL53L0X_MEASURE, VL53L0X_MEM_SIZE, VL53L0X_PAGE_REGISTER, VL53L0X_REGISTERS, VL53L0X_WRITE_CLEAR, vl53l0xBehaviour, vl53l0xBudgetUs } from './vl53l0x'
 import { describeLm75, LM75_MEM_SIZE, LM75_REGISTER_BYTES, LM75_REGISTERS, lm75Behaviour } from './lm75'
+import { describeEvo, EVO_ADDRESS, EVO_MAX_RANGE_MM, EVO_MEM_SIZE, EVO_REGISTER_BYTES, EVO_REGISTERS, evoBehaviour } from './terarangerEvo'
 import type { FcLinkConfig } from './types'
 
 /** `rw`, `ro`, or a mask of the bits the I2C master may change. */
@@ -421,6 +422,33 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     params: [{ key: 'temperatureC', label: 'Temperature', unit: '°C', min: -55, max: 125, step: 0.5, initial: 25 }],
     behaviour: lm75Behaviour,
     describe: describeLm75
+  },
+  {
+    id: 'teraranger_evo',
+    name: 'TeraRanger Evo rangefinder',
+    description:
+      'Terabee single point time-of-flight distance sensor (Evo 60m, 40m, 15m, 3m) on its I2C / UART backboard. The flight controller writes a command and reads the answer: 0x00 for the latest distance in millimetres with a CRC8, 0x01 for the identification 0xA1. Set the distance of the target and the limits of the version; closer than the minimum reads 0x0000, further than the maximum 0xFFFF, and a sensor that cannot measure 0x0001. A new address sent with 0xA2 is shown but not taken over. Bridge firmware 0.9.',
+    icon: 'straighten',
+    kind: I2cKind.REGMAP,
+    // The address can be changed over I2C (command 0xA2) on the real part; the simulated one stays where it is put.
+    addresses: [EVO_ADDRESS],
+    memSize: EVO_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    registerBytes: EVO_REGISTER_BYTES,
+    defaultAccess: 'ro',
+    registers: EVO_REGISTERS,
+    // The manual gives neither clock stretching nor a start-up time.
+    timing: { ...NO_DELAYS },
+    params: [
+      { key: 'distanceMm', label: 'Distance', unit: 'mm', min: 0, max: 65000, step: 1, initial: 1000 },
+      // The manual does not give the limits of the versions: the maximum is the Evo 60m by its name, the minimum an example.
+      { key: 'minRangeMm', label: 'Minimum distance of the version', unit: 'mm', min: 0, max: 5000, step: 1, initial: 500 },
+      { key: 'maxRangeMm', label: 'Maximum distance of the version', unit: 'mm', min: 1000, max: 65000, step: 1, initial: EVO_MAX_RANGE_MM },
+      { key: 'unable', label: 'Unable to measure (0 = no, 1 = yes)', unit: '', min: 0, max: 1, step: 1, initial: 0 }
+    ],
+    behaviour: evoBehaviour,
+    describe: describeEvo
   }
 ]
 

@@ -36,6 +36,7 @@ import { decodeIst8310, IST8310_NEXT, IST8310_REG, ist8310Behaviour, ist8310Raw 
 import { decodeQmc5883l, QMC5883L_NEXT, QMC5883L_REG, qmc5883lBehaviour, qmc5883lPeriodUs, qmc5883lRaw } from '@shared/qmc5883l'
 import { airspeedMs, decodeMs4525, ms4525Behaviour, ms4525PressureRaw, ms4525TemperatureRaw } from '@shared/ms4525'
 import { decodeLm75, lm75Behaviour, lm75Raw, lm75Temperature } from '@shared/lm75'
+import { decodeEvo, describeEvo, EVO_CMD, EVO_MEM_SIZE, evoAnswer, evoBehaviour, evoCrc8, evoDistanceRaw } from '@shared/terarangerEvo'
 import { decodeOledState, decodeSsd1306State, renderOled, renderSsd1306, SSD1306_HEIGHT, SSD1306_WIDTH } from '@shared/ssd1306'
 import { decodeVl53l0x, VL53L0X_NEXT, VL53L0X_REG, vl53l0xBehaviour, vl53l0xBudgetUs, vl53l0xRangeRaw, vl53l0xResult } from '@shared/vl53l0x'
 
@@ -917,6 +918,68 @@ describe('LM75', () => {
   })
 })
 
+describe('TeraRanger Evo', () => {
+  const evo = deviceType('teraranger_evo')!
+
+  it('computes the CRC8 of the two frames printed in the manual', () => {
+    // UART commands of chapter 4.4.2 with their checksum: 00 11 01 45 (text mode) and 00 11 02 4C (binary mode).
+    expect(evoCrc8([0x00, 0x11, 0x01])).toBe(0x45)
+    expect(evoCrc8([0x00, 0x11, 0x02])).toBe(0x4c)
+    // No other polynomial and initial value gives both.
+    const crc = (bytes: number[], poly: number, init: number): number => bytes.reduce((c, b) => { c ^= b; for (let i = 0; i < 8; i++) c = c & 0x80 ? ((c << 1) ^ poly) & 0xff : (c << 1) & 0xff; return c }, init)
+    const fits: number[][] = []
+    for (let poly = 0; poly < 256; poly++) for (let init = 0; init < 256; init++) if (crc([0x00, 0x11, 0x01], poly, init) === 0x45 && crc([0x00, 0x11, 0x02], poly, init) === 0x4c) fits.push([poly, init])
+    expect(fits).toEqual([[0x07, 0x00]])
+    expect(evoCrc8(Uint8Array.from('123456789', (c) => c.charCodeAt(0)))).toBe(0xf4)
+  })
+
+  it('has three bytes of memory behind every command byte, the identification 0xA1 and one writable byte', () => {
+    expect(evo).toMatchObject({ kind: I2cKind.REGMAP, memSize: 768, regAddrBytes: 1, autoIncrement: true, registerBytes: 3, addresses: [0x31] })
+    expect(EVO_MEM_SIZE).toBe(768)
+    expect(Array.from(encodeRegWidth(0x31, evo.registerBytes!))).toEqual([0x31, 3])
+    expect(newI2cDevice(evo, []).address).toBe(0x31)
+    const mem = buildResetImage(evo)
+    expect(mem[EVO_CMD.WHO_AM_I * 3]).toBe(0xa1)
+    expect(Array.from(mem).filter((b) => b !== 0)).toEqual([0xa1])
+    const mask = buildWriteMask(evo)
+    expect(Array.from(mask.keys()).filter((i) => mask[i] !== 0)).toEqual([EVO_CMD.CHANGE_BASE_ADDR * 3])
+  })
+
+  it('answers with the distance MSB first, and with the three special values of the manual', () => {
+    const limits = { minRangeMm: 500, maxRangeMm: 60000, unable: 0 }
+    expect(evoDistanceRaw({ ...limits, distanceMm: 1000 })).toBe(1000)
+    expect(evoDistanceRaw({ ...limits, distanceMm: 1234.4 })).toBe(1234)
+    expect([evoDistanceRaw({ ...limits, distanceMm: 500 }), evoDistanceRaw({ ...limits, distanceMm: 60000 })]).toEqual([500, 60000])
+    expect([evoDistanceRaw({ ...limits, distanceMm: 499 }), evoDistanceRaw({ ...limits, distanceMm: 0 })]).toEqual([0x0000, 0x0000])
+    expect(evoDistanceRaw({ ...limits, distanceMm: 60001 })).toBe(0xffff)
+    expect(evoDistanceRaw({ ...limits, distanceMm: 1000, unable: 1 })).toBe(0x0001)
+    // 0, 1 and 0xFFFF never stand for a distance, whatever the limits are.
+    expect([0, 1, 2].map((distanceMm) => evoDistanceRaw({ minRangeMm: 0, maxRangeMm: 65000, distanceMm }))).toEqual([0, 0, 2])
+    expect([65534, 65000].map((distanceMm) => evoDistanceRaw({ minRangeMm: 0, maxRangeMm: 65535, distanceMm: distanceMm + 1 }))).toEqual([0xffff, 65001])
+    expect(evoAnswer(1000)).toEqual([0x03, 0xe8, 0xa9])
+    expect([evoAnswer(0x0000), evoAnswer(0x0001), evoAnswer(0xffff)]).toEqual([[0x00, 0x00, 0x00], [0x00, 0x01, 0x07], [0xff, 0xff, 0x24]])
+  })
+
+  it('follows the conditions set in the app, the three bytes of the answer in one piece', () => {
+    const mem = buildResetImage(evo)
+    const params = deviceParamsAt(evo, newI2cDevice(evo, []), 0)
+    expect(params).toEqual({ distanceMm: 1000, minRangeMm: 500, maxRangeMm: 60000, unable: 0 })
+    const writes = evoBehaviour(params, mem)
+    expect(writes).toEqual([{ offset: 0, bytes: [0x03, 0xe8, 0xa9] }])
+    mem.set(writes[0].bytes, 0)
+    expect(evoBehaviour(params, mem)).toEqual([])
+    expect(decodeEvo(mem)).toEqual({ raw: 1000, crcOk: true, state: 'distance', newAddress: null })
+    // The power-on image, before the app has set anything, is a valid answer too: target too close.
+    expect(decodeEvo(buildResetImage(evo))).toMatchObject({ raw: 0, crcOk: true, state: 'tooClose' })
+    expect(evoBehaviour({ ...params, distanceMm: 70000 }, mem)).toEqual([{ offset: 0, bytes: [0xff, 0xff, 0x24] }])
+    // A new address the flight controller sent is kept and told, and changes nothing else.
+    mem[EVO_CMD.CHANGE_BASE_ADDR * 3] = 0x42
+    expect(evoBehaviour(params, mem)).toEqual([])
+    expect(decodeEvo(mem).newAddress).toBe(0x42)
+    expect(Object.fromEntries(describeEvo(mem))).toMatchObject({ 'Answer to TRIGGER READING': '03 E8 A9', 'The flight controller reads': '1000 mm', 'Answer to WHO_AM_I': '0xA1' })
+  })
+})
+
 // ---------------------------------------------------------------------------------------------------------------
 // The app's client against the real firmware code, built for the PC with a simulated bus and flight controller:
 //   cd firmware && pio run -e sim
@@ -941,7 +1004,7 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
 
   it('answers HELLO', async () => {
     const info = await client.hello(2000)
-    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.15' })
+    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.16' })
     expect(info.kinds).toBeGreaterThan(I2cKind.SH1107)
   })
 
@@ -1246,6 +1309,47 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x48))
   }, 15000)
 
+  it('simulates a TeraRanger Evo: a command byte, then its answer in the next read', async () => {
+    const evo = deviceType('teraranger_evo')!
+    const info = await client.hello()
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x31, kind: evo.kind, regAddrBytes: 1, autoIncrement: true, memSize: evo.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(evo), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x31, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(evo)
+    for (const run of nonDefaultRuns(image, 0x00, info.maxAtomicWrite)) await client.writeMemory(0x31, run.offset, run.bytes, info.maxAtomicWrite)
+    await client.request(Cmd.DEV_REG_WIDTH, encodeRegWidth(0x31, evo.registerBytes!))
+    const params = { distanceMm: 1234, minRangeMm: 500, maxRangeMm: 60000, unable: 0 }
+    for (const w of evoBehaviour(params, image)) await client.writeMemory(0x31, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    const decoder = new TraceDecoder(info.ticksPerUs)
+    const log: { read: boolean; bytes: number[] }[] = []
+    client.onEvent = (frame) => {
+      if (frame.cmd === Cmd.EVT_TRACE) for (const r of decoder.feed(frame.payload)) if (r.address === 0x31 && r.acked) log.push({ read: r.read, bytes: r.bytes })
+    }
+    await client.request(Cmd.TRACE, Uint8Array.of(1))
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x31, 1))
+    // The simulated flight controller asks WHO_AM_I, then triggers a reading and reads three bytes, ten times a second.
+    const distances = (): number[][] => log.filter((r) => r.read && r.bytes.length === 3).map((r) => r.bytes)
+    const deadline = Date.now() + 8000
+    while (distances().length < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    expect(distances().length).toBeGreaterThanOrEqual(3)
+    for (const bytes of distances()) expect(bytes).toEqual([0x04, 0xd2, evoCrc8([0x04, 0xd2])])
+    // A read follows the command before it: 0xA1 after WHO_AM_I, the distance after TRIGGER READING.
+    for (let i = 1; i < log.length; i++) {
+      if (!log[i].read) continue
+      expect(log[i - 1]).toMatchObject({ read: false })
+      expect(log[i].bytes).toEqual(log[i - 1].bytes[0] === EVO_CMD.WHO_AM_I ? [0xa1] : [0x04, 0xd2, evoCrc8([0x04, 0xd2])])
+    }
+    // The target goes out of reach, set the way the app does it: the next answers say so, checksum included.
+    const mem = (await client.readMemory(0x31, 0, evo.memSize))!.data
+    for (const w of evoBehaviour({ ...params, distanceMm: 61000 }, mem)) await client.writeMemory(0x31, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    const before = distances().length
+    while (distances().length < before + 4 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    await client.request(Cmd.TRACE, Uint8Array.of(0))
+    client.onEvent = () => undefined
+    for (const bytes of distances()) expect([[0x04, 0xd2, evoCrc8([0x04, 0xd2])], [0xff, 0xff, 0x24]]).toContainEqual(bytes)
+    expect(distances().at(-1)).toEqual([0xff, 0xff, 0x24])
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x31))
+  }, 15000)
+
   it('makes a device stay silent at random, as often as asked', async () => {
     const pcf = deviceType('pcf8574')!
     await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x20, kind: pcf.kind, regAddrBytes: 0, autoIncrement: false, memSize: pcf.memSize, timing: pcf.timing }))
@@ -1491,7 +1595,7 @@ describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the
     await remote.addDevice({ type: 'ssd1306' })
     expect(device('0x3C')).toMatchObject({ type: 'ssd1306', on_the_bus: false })
     const connected = (await remote.connect({ tcp_port: port })) as Status
-    expect(connected).toMatchObject({ running: true, ready: true, bridge: { firmware: '0.15', hardware: 'PC simulator of the bridge' } })
+    expect(connected).toMatchObject({ running: true, ready: true, bridge: { firmware: '0.16', hardware: 'PC simulator of the bridge' } })
     const added = (await remote.addDevice({ type: 'qmc5883l', params: { fieldX: 30 } })) as { device: Status['devices'][number] }
     expect(added.device).toMatchObject({ address: '0x0D', type: 'qmc5883l', online: true, params: { fieldX: 30, fieldY: 0 } })
     expect(pushed.at(-1)).toHaveLength(2)
@@ -1611,7 +1715,7 @@ describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the
       const all = await names(true)
       expect(all.tools).toHaveLength(12)
       expect(((await all.call('i2c_list_device_types')) as { type: string }[]).map((t) => t.type)).toContain('qmc5883l')
-      expect(await all.call('i2c_status')).toMatchObject({ ready: true, bridge: { firmware: '0.15' } })
+      expect(await all.call('i2c_status')).toMatchObject({ ready: true, bridge: { firmware: '0.16' } })
       // A change through the server reaches the bridge: the field of the compass, then a short hold of the clock.
       expect(await all.call('i2c_set_device', { device: '0x0D', params: { fieldY: 12.5 }, timing: { busy_after_write_us: 100 } })).toMatchObject({ device: { params: { fieldY: 12.5 }, timing: { busy_after_write_us: 100 } } })
       const holds = status().line_hold.holds_begun

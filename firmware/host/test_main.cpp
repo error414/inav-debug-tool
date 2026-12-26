@@ -457,6 +457,142 @@ static void testRepeatingMeasurement() {
   CHECK(request(CMD_DEV_REMOVE, {0x0D}).status == ST_OK);
 }
 
+/**
+ * What INAV does to the bus with a dashboard, a barometer and a compass: an unbroken stream of short writes to
+ * the display, and in between a BMP280 whose forced measurements end and a QMC5883L that measures on its own.
+ * Their ends are due while the bus is busy, so the bridge has them to do in the short gaps between two
+ * transactions, where the next START is never far. The master is the engine's own clockwork here (transferAll),
+ * its gaps sweep through every phase, and its START is as short as the bus speed allows.
+ *
+ * Measured with a MATEKH743 at 400 kHz and firmware 0.15: about 5 I2C errors a second with exactly this set of
+ * devices. The bridge ended both measurements between two samples of the bus, was away for longer than the
+ * START and the low time of the first clock, took the first address bit for the START and read 0x78 (0x3C,
+ * write) as 0xF1.
+ */
+static void testBusyBus(uint32_t hz) {
+  std::printf("measurements ending under a stream of display writes at %u kHz\n", hz / 1000);
+  constexpr uint32_t BMP_US = 300, QMC_US = 250, N = 4000;
+  // No longer than this may the engine be away from an idle bus: 1 us, half of what a 400 kHz master leaves.
+  constexpr uint32_t BLIND_LIMIT = hal::TICKS_PER_US;
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x3C, KIND_SSD1306, 0) == ST_OK);
+  CHECK(addDevice(0x77, KIND_REGMAP, 512, 1, {}, true, DEV_FLAG_AUTO_INCREMENT | DEV_FLAG_WRITE_PAIRS) == ST_OK);
+  CHECK(addDevice(0x0D, KIND_REGMAP, 512) == ST_OK);
+  // BMP280: mode 01 in ctrl_meas (0xF4) is a forced measurement; then the six data bytes appear and the mode is 00.
+  Bytes bmp = {0x77};
+  put16(bmp, 0xF4);
+  bmp.insert(bmp.end(), {0x03, 0x01});
+  put32(bmp, BMP_US);
+  put16(bmp, 0xF4);
+  bmp.push_back(0x03);
+  put16(bmp, 0);
+  bmp.push_back(0);
+  put16(bmp, 0);
+  bmp.push_back(0);
+  put16(bmp, 0xF7);
+  put16(bmp, 0x100);
+  bmp.push_back(6);
+  CHECK(request(CMD_DEV_MEASURE, bmp).status == ST_OK);
+  const Bytes pressure = {0x51, 0x52, 0x53, 0x81, 0x82, 0x83};
+  CHECK(memWrite(0x77, 0x100, pressure) == ST_OK);
+  // QMC5883L: continuous mode, as in testRepeatingMeasurement().
+  CHECK(request(CMD_DEV_READ_CLEAR, {0x0D, 0x00, 0x00, 0x05, 0x00, 0x06, 0x00, 0x05}).status == ST_OK);
+  Bytes qmc = {0x0D};
+  put16(qmc, 0x09);
+  qmc.insert(qmc.end(), {0x03, 0x01});
+  put32(qmc, QMC_US);
+  put16(qmc, 0x06);
+  qmc.push_back(0x00);
+  put16(qmc, 0x06);
+  qmc.push_back(0x01);
+  put16(qmc, 0x00);
+  qmc.push_back(0x00);
+  put16(qmc, 0x00);
+  put16(qmc, 0x100);
+  qmc.push_back(9);
+  qmc.insert(qmc.end(), {0x02, 0x04});
+  CHECK(request(CMD_DEV_MEASURE, qmc).status == ST_OK);
+  const Bytes field = {1, 2, 3, 4, 5, 6, 0x00, 0x34, 0x12};
+  CHECK(memWrite(0x0D, 0x100, field) == ST_OK);
+  CHECK(bus.write(0x0D, {0x09, 0x01}, hz).ok);
+
+  enum What : uint8_t { DISPLAY_DATA, DISPLAY_CMD, BMP_CHECK, BMP_START, QMC_TAKE };
+  std::vector<sim::Transfer> all;
+  std::vector<What> what;
+  uint32_t addresses = 0, toDisplay = 0, toBmp = 0, toQmc = 0, dataBytes = 0, cmdBytes = 0;
+  for (uint32_t i = 0; i < N; i++) {
+    sim::Transfer t;
+    t.hz = hz;
+    t.preWaitTicks = (i * 7) % 43;
+    t.startHoldTicks = (uint32_t)(0.6 * hal::TICKS_PER_US * 400000 / hz);
+    What w = (i & 1) ? DISPLAY_CMD : DISPLAY_DATA;
+    if (i % 16 == 0) w = BMP_CHECK;
+    if (i % 16 == 1) w = BMP_START;
+    if (i % 16 == 9) w = QMC_TAKE;
+    if (w == DISPLAY_DATA) t.segments = {{0x3C, false, {0x40, (uint8_t)i}, 0}};
+    if (w == DISPLAY_CMD) t.segments = {{0x3C, false, {0x80, 0xE3}, 0}};
+    if (w == BMP_CHECK) t.segments = {{0x77, false, {0xF4}, 0}, {0x77, true, {}, 1}, {0x77, false, {0xF7}, 0}, {0x77, true, {}, 6}};
+    if (w == BMP_START) t.segments = {{0x77, false, {0xF4, 0x25}, 0}};
+    if (w == QMC_TAKE) t.segments = {{0x0D, false, {0x06}, 0}, {0x0D, true, {}, 1}, {0x0D, false, {0x00}, 0}, {0x0D, true, {}, 6}};
+    addresses += (uint32_t)t.segments.size();
+    (w <= DISPLAY_CMD ? toDisplay : w == QMC_TAKE ? toQmc : toBmp) += (uint32_t)t.segments.size();
+    dataBytes += w == DISPLAY_DATA;
+    cmdBytes += w == DISPLAY_CMD;
+    all.push_back(t);
+    what.push_back(w);
+  }
+
+  const Bytes before = request(CMD_GET_STATS).data;
+  hal::takeIdleGap();
+  std::atomic<bool> done{false};
+  std::vector<sim::Result> results;
+  std::thread master([&] {
+    results = bus.transferAll(all);
+    done.store(true);
+  });
+  // Meanwhile the PC keeps the next results ready, as the app does.
+  int pcWrites = 0, pcErrors = 0;
+  while (!done.load()) {
+    pcErrors += memWrite(0x77, 0x100, pressure) != ST_OK;
+    pcErrors += memWrite(0x0D, 0x100, field) != ST_OK;
+    pcWrites += 2;
+  }
+  master.join();
+  const uint32_t blind = hal::takeIdleGap();
+  const Bytes after = request(CMD_GET_STATS).data;
+
+  // Every address was read as it was sent and acknowledged; nothing was taken for an address that was none.
+  uint32_t failed = 0, unfinished = 0, noData = 0;
+  for (uint32_t i = 0; i < results.size(); i++) {
+    const sim::Result& r = results[i];
+    if (!r.ok) {
+      if (!failed++) std::printf("  first failure: transfer %u (kind %u), segment %d\n", i, what[i], r.nackSegment);
+      continue;
+    }
+    // A forced measurement started 15 transfers ago has ended and shows as a whole; the compass always has data.
+    if (what[i] == BMP_CHECK && i >= 16 && (r.data[0] != 0x24 || Bytes(r.data.begin() + 1, r.data.end()) != pressure)) unfinished++;
+    if (what[i] == QMC_TAKE && (!(r.data[0] & 0x01) || Bytes(r.data.begin() + 1, r.data.end()) != Bytes(field.begin(), field.begin() + 6))) noData++;
+  }
+  auto transactions = [](const Bytes& stats, uint8_t addr) {
+    for (size_t at = 22; at + 26 <= stats.size(); at += 26)
+      if (stats[at] == addr) return get32(stats, at + 6);
+    return 0xFFFFFFFFu;
+  };
+  std::printf("  %u transfers, %u failed; %d PC writes; longest time away from an idle bus %.2f us\n", N, failed, pcWrites, us(blind));
+  CHECK(results.size() == N && failed == 0);
+  CHECK(unfinished == 0 && noData == 0);
+  CHECK(pcErrors == 0 && pcWrites > 0);
+  CHECK(get32(after, 0) - get32(before, 0) == addresses);
+  CHECK(get32(after, 4) == get32(before, 4) && get32(after, 8) == get32(before, 8));
+  CHECK(transactions(after, 0x3C) - transactions(before, 0x3C) == toDisplay);
+  CHECK(transactions(after, 0x77) - transactions(before, 0x77) == toBmp);
+  CHECK(transactions(after, 0x0D) - transactions(before, 0x0D) == toQmc);
+  const Mem state = memRead(0x3C, SSD1306_STATE, 32);
+  CHECK(get32(state.data, S_DATA_COUNT) == dataBytes && get32(state.data, S_CMD_COUNT) == cmdBytes);
+  CHECK(blind <= BLIND_LIMIT);
+  CHECK(request(CMD_RESET).status == ST_OK);
+}
+
 static void testPagesAndWriteClear() {
   SECTION("register pages and write-to-clear rules");
   CHECK(request(CMD_RESET).status == ST_OK);
@@ -638,6 +774,47 @@ static void testRegisterWidth() {
   // Back to one byte per address: a plain register map with auto-increment.
   CHECK(request(CMD_DEV_REG_WIDTH, {0x48, 1}).status == ST_OK);
   CHECK(bus.read(0x48, {0x04}, 3).data == Bytes({0x46, 0x80, 0x50}));
+}
+
+/**
+ * A sensor that takes a command byte and answers in the next read, set up the way the app sets up a TeraRanger Evo:
+ * three bytes of memory behind every command byte, 256 of them.
+ */
+static void testCommandAnswer() {
+  SECTION("command and answer (TeraRanger Evo)");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x31, KIND_REGMAP, 768) == ST_OK);
+  CHECK(request(CMD_DEV_REG_WIDTH, {0x31, 3}).status == ST_OK);
+  // Read-only except the byte behind CHANGE_BASE_ADDR (0xA2).
+  for (uint16_t at = 0; at < 768; at += 64) {
+    Bytes mask(64, 0x00);
+    if (at <= 0xA2 * 3 && 0xA2 * 3 < at + 64) mask[0xA2 * 3 - at] = 0xFF;
+    CHECK(memWrite(0x31, at, mask, SPACE_WRITE_MASK) == ST_OK);
+  }
+  // 1000 mm with its CRC8 (polynomial 0x07), and the identification.
+  CHECK(memWrite(0x31, 0, {0x03, 0xE8, 0xA9, 0xA1}) == ST_OK);
+
+  // TRIGGER READING: the command in one transaction, the three bytes of the answer in the next.
+  CHECK(bus.write(0x31, {0x00}).ok);
+  CHECK(bus.read(0x31, {}, 3).data == Bytes({0x03, 0xE8, 0xA9}));
+  // The answer stays: the sensor is free running and can be read at any time.
+  CHECK(bus.read(0x31, {}, 3).data == Bytes({0x03, 0xE8, 0xA9}));
+  // WHO_AM_I, then back to the distance. A command and its read may also be joined by a repeated START.
+  CHECK(bus.write(0x31, {0x01}).ok);
+  CHECK(bus.read(0x31, {}, 1).data == Bytes({0xA1}));
+  CHECK(bus.read(0x31, {0x00}, 3).data == Bytes({0x03, 0xE8, 0xA9}));
+  // The PC changes the answer in one piece between two transactions: target too far away.
+  CHECK(memWrite(0x31, 0, {0xFF, 0xFF, 0x24}) == ST_OK);
+  CHECK(bus.read(0x31, {}, 3).data == Bytes({0xFF, 0xFF, 0x24}));
+  // CHANGE_BASE_ADDR keeps the address that follows it; nothing else can be written, and 0xFF, the last command
+  // byte there is, has three bytes of its own and not those of another command.
+  CHECK(bus.write(0x31, {0xA2, 0x42}).ok);
+  CHECK(bus.write(0x31, {0x00, 0x12, 0x34, 0x56}).ok);
+  CHECK(bus.write(0x31, {0x01, 0x00}).ok);
+  CHECK(memRead(0x31, 0xA2 * 3, 3).data == Bytes({0x42, 0x00, 0x00}));
+  CHECK(memRead(0x31, 0, 4).data == Bytes({0xFF, 0xFF, 0x24, 0xA1}));
+  CHECK(bus.read(0x31, {0xFF}, 3).data == Bytes({0x00, 0x00, 0x00}));
+  CHECK(bus.read(0x31, {0x00}, 3).data == Bytes({0xFF, 0xFF, 0x24}));
 }
 
 static void testTiming() {
@@ -1377,8 +1554,10 @@ int main() {
   testWritePairs();
   testSensorRules();
   testRepeatingMeasurement();
+  for (uint32_t hz : {100000u, 400000u, 800000u}) testBusyBus(hz);
   testPagesAndWriteClear();
   testRegisterWidth();
+  testCommandAnswer();
   testTiming();
   testFaults();
   testSsd1306();

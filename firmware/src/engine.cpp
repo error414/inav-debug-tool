@@ -57,25 +57,90 @@ ENGINE_INLINE void Engine::measureStart(Device* d) {
     }
 }
 
-/** Only between transactions or right after an address byte: nobody else holds the sequence lock of `d` then. */
-ENGINE_INLINE void Engine::measureEnd(Device* d, uint64_t now) {
-  const uint64_t period = d->measure.delay;
+/**
+ * One step of the end of the measurement of `ending_`: what Measure describes, in pieces of a few dozen
+ * instructions (the numbers given to hal::work() are counted in the ESP32 build).
+ *
+ * The idle loop does one step between two samples of the bus and nothing else that takes time, because while it
+ * computes it does not see a START, and the master raises the clock for the first address bit as little as
+ * 1.9 us later (400 kHz). Up to firmware 0.15 it ended every measurement that was due in one go, about a microsecond
+ * for each; with a display that leaves the bus hardly ever idle the measurements of two sensors came due together,
+ * and now and then the bridge returned to the bus after that first clock edge, took the first address bit for
+ * the START and read the address one bit late (0x3C, write, as 0xF1: an address nobody has).
+ *
+ * The memory of the device is locked (sequence number odd) from the first step to the last. A transaction that
+ * begins in between finds the end unfinished; transaction() finishes it under the acknowledge of the address,
+ * where the bridge holds the clock, before the master can read or write a byte of any device.
+ */
+ENGINE_INLINE void Engine::endStep() {
+  Device* d = ending_;
+  const Measure& ms = d->measure;
+  if (endStage_ == END_BEGIN) {
+    hal::work(60);
+    d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    endStage_ = END_DONE;
+    endAgain_ = false;
+    if (!ms.enabled) return;  // switched off meanwhile
+    if (!ms.clearAtStart) {
+      if ((d->mem[ms.trigReg] & ms.trigMask) != ms.trigValue) return;  // called off meanwhile
+      d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
+    }
+    // Data overrun: the result before was not taken, or more than one measurement was due. Decided before the
+    // copy, which may run over setReg and bring flags of its own.
+    endOver_ = (ms.repeat && ms.delay && endNow_ - d->measAt >= ms.delay) || (ms.setMask && (d->mem[ms.setReg] & ms.setMask) == ms.setMask);
+    endAgain_ = ms.repeat;
+    endPos_ = 0;
+    endStage_ = END_COPY;
+    return;
+  }
+  if (endStage_ == END_COPY) {
+    uint32_t i = endPos_;
+    const uint32_t to = i + END_CHUNK < ms.copyLen ? i + END_CHUNK : ms.copyLen;
+    hal::work(12 + 9 * (to - i));
+    for (; i < to; i++) d->mem[ms.copyDst + i] = d->mem[ms.copySrc + i];
+    endPos_ = (uint8_t)i;
+    if (i >= ms.copyLen) endStage_ = END_SET;
+    return;
+  }
+  if (endStage_ == END_SET) {
+    hal::work(25);
+    if (!ms.condMask || (d->mem[ms.condReg] & ms.condMask)) {
+      d->mem[ms.setReg] |= ms.setMask;
+      if (endOver_) d->mem[ms.setReg] |= ms.overMask;
+    }
+    endStage_ = END_DONE;
+    return;
+  }
+  hal::work(45);
   d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
-  const bool again = measureFinish(d, d->measure.repeat && period && now - d->measAt >= period);
-  d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
-  if (!again || !period) return measureDrop(d);
+  ending_ = nullptr;
+  const uint64_t period = ms.delay;
+  if (!endAgain_ || !period) return measureDrop(d);
   // A repeating measurement: the next one ends a period later. Where periods were missed (the bus was busy for
   // longer than one) the rhythm starts over from now; no division in here, this runs from RAM with interrupts off.
   d->measAt += period;
-  if (d->measAt <= now) d->measAt = now + period;
+  if (d->measAt <= endNow_) d->measAt = endNow_ + period;
 }
 
-/** Ends the measurements that are due. Only between transactions. */
-ENGINE_INLINE void Engine::measureDue(uint64_t now) {
-  for (uint32_t i = 0; i < MAX_MEASURING; i++) {
-    Device* d = measuring_[i];
-    if (d && now >= d->measAt) measureEnd(d, now);
-  }
+/**
+ * Ends the measurement of `d` in one piece. Only where nobody waits for the bridge: under an acknowledge, with
+ * the clock held, or during a line hold.
+ */
+ENGINE_INLINE void Engine::measureEnd(Device* d, uint64_t now) {
+  endAll();
+  endBegin(d, now);
+  endAll();
+}
+
+/**
+ * Looks at one of the devices that are measuring, the next one with every call, and begins the end of its
+ * measurement when that is due; endStep() does the rest.
+ */
+ENGINE_INLINE void Engine::measureScan(uint64_t now) {
+  hal::work(40);
+  Device* d = measuring_[scan_];
+  scan_ = (scan_ + 1) & (MAX_MEASURING - 1);
+  if (d && now >= d->measAt) endBegin(d, now);
 }
 
 uint32_t Engine::readTrace(uint32_t* out, uint32_t max) {
@@ -255,6 +320,7 @@ ENGINE_FN void Engine::serviceOp() {
     Device* d = op->dev;
     if (d) d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     memcpy(op->dst, op->src, op->len);
+    hal::work(40 + op->len);  // the longest thing the idle loop does in one piece: about 0.6 us for 64 bytes
     if (d) d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
   } else if (op->type == OP_ONLINE) {
     Device* d = op->dev;
@@ -318,9 +384,6 @@ ENGINE_FN void Engine::transaction() {
     const uint64_t now = time64();
     const bool listen = listenOnly_.load(std::memory_order_relaxed);
     Device* d = listen ? nullptr : table_[ab >> 1];
-    // A measurement that ended while the bus was busy: the master must see its result from here on. It is
-    // carried out below, once the acknowledge is on the line.
-    Device* const due = d && d->measPending && now >= d->measAt ? d : nullptr;
     if (d && (!d->online || now < d->onlineAt)) d = nullptr;
     if (d && d->busy) {
       if (now < d->busyUntil) {
@@ -343,7 +406,8 @@ ENGINE_FN void Engine::transaction() {
     }
     if (!d) {
       // Not ours: leave both lines alone and watch what the master and the rest of the bus say to each other.
-      if (due) measureEnd(due, now);
+      // Nothing else is done here: the bridge does not hold the clock, so the ninth one comes when the master
+      // likes. A measurement that is due, or half ended, is the idle loop's.
       bool acked = false;
       e = recvAck(acked);
       trace((uint32_t)TR_START << 24 | (acked ? (TR_FLAG_ACK | TR_FLAG_OTHER) << 16 : 0) | ab);
@@ -364,7 +428,11 @@ ENGINE_FN void Engine::transaction() {
 
     // The acknowledge first, the bookkeeping under the ninth clock: see ackBegin().
     ackBegin(d->timing.sdaDelay);
-    if (due) measureEnd(due, now);
+    // The clock is held from here to ackEnd(): the place for whatever takes time. An end the idle loop was in
+    // the middle of is finished, and a measurement of this device that ended while the bus was busy is carried
+    // out: the master must see its result from here on.
+    endAll();
+    if (d->measPending && now >= d->measAt) measureEnd(d, now);
     trace((uint32_t)TR_START << 24 | TR_FLAG_ACK << 16 | ab);
     trace((uint32_t)(now >> 8));
     dev = d;
@@ -475,8 +543,13 @@ ENGINE_FN void Engine::hold() {
     const uint64_t t = (now - t0) >> 8;
     holdTime256 = t > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)t;
     if (holdStop_.load(std::memory_order_relaxed) || (len && now - t0 >= len)) break;
-    // The devices live on: measurements end, the PC reads and writes their memory.
-    if (measuringCount_) measureDue(now);
+    // The devices live on: measurements end, the PC reads and writes their memory. Nobody waits for the bridge
+    // here, so an end is done in one piece.
+    if (ending_) endAll();
+    else if (measuringCount_) {
+      measureScan(now);
+      endAll();
+    }
     if (opState_.load(std::memory_order_acquire) == POSTED) {
       serviceOp();
       prev = hal::read();
@@ -502,7 +575,8 @@ ENGINE_FN void Engine::run() {
   uint32_t settle = 0;
   for (;;) {
     uint32_t p = hal::read() & IDLE_BUS;
-    if (opState_.load(std::memory_order_acquire) == POSTED) {
+    // Not in the middle of the end of a measurement: its device is locked, and the PC may be changing just that.
+    if (opState_.load(std::memory_order_acquire) == POSTED && !ending_) {
       serviceOp();
       // The copy took a moment. `prev` is from before it, so a START that happened meanwhile is still seen below.
       p = hal::read() & IDLE_BUS;
@@ -531,7 +605,10 @@ ENGINE_FN void Engine::run() {
     }
     prev = p;
     ++housekeeping;
-    if (measuringCount_ && !(housekeeping & 0xFF)) measureDue(time64());
+    // At most one short step per sample of the bus, see endStep(). Every device that measures is looked at once
+    // in 256 samples.
+    if (ending_) endStep();
+    else if (measuringCount_ && !(housekeeping & 0x3F)) measureScan(time64());
     if (!(housekeeping & 0x3FFF)) {
       time64();
       if (!hal::alive()) return;
