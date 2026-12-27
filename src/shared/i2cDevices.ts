@@ -3,6 +3,9 @@ import { BMP280_MEM_SIZE, BMP280_REGISTERS, bmp280Behaviour, describeBmp280, BMP
 import { BMP388_MEASURE, BMP388_MEM_SIZE, BMP388_READ_CLEAR, BMP388_REGISTERS, BMP388_WRITE_CLEAR, bmp388Behaviour, bmp388MeasureUs, describeBmp388 } from './bmp388'
 import { BMP085_MEASURE, BMP085_MEM_SIZE, BMP085_PAGE_REGISTER, bmp085Behaviour, bmp085Registers, describeBmp085 } from './bmp085'
 import { describeIst8310, IST8310_MEASURE, IST8310_MEM_SIZE, IST8310_READ_CLEAR, IST8310_REGISTERS, ist8310Behaviour } from './ist8310'
+import { describeUs42, US42_ADDRESS, US42_MAX_CM, US42_MEM_SIZE, US42_MIN_CM, US42_REGISTER_BYTES, US42_REGISTERS, us42Behaviour } from './gyUs42'
+import { describeIst8308, IST8308_MEASURE, IST8308_MEM_SIZE, IST8308_READ_CLEAR, IST8308_REGISTERS, IST8308_WRITE_CLEAR, ist8308Behaviour, ist8308MeasureRule } from './ist8308'
+import { describeMag3110, MAG3110_MEASURE, MAG3110_MEM_SIZE, MAG3110_READ_CLEAR, MAG3110_REGISTERS, mag3110Behaviour, mag3110MeasureRule } from './mag3110'
 import { describeQmc5883l, QMC5883L_MEASURE, QMC5883L_MEM_SIZE, QMC5883L_READ_CLEAR, QMC5883L_REGISTERS, QMC5883L_WRITE_CLEAR, qmc5883lBehaviour, qmc5883lPeriodUs } from './qmc5883l'
 import { AK8963_MEASURE, AK8963_MEM_SIZE, AK8963_RANGE_UT, AK8963_READ_CLEAR, AK8963_REGISTERS, AK8963_WRITE_CLEAR, ak8963Behaviour, describeAk8963 } from './ak8963'
 import { describeMs4525, MS4525_MEM_SIZE, ms4525Behaviour } from './ms4525'
@@ -91,6 +94,12 @@ export interface I2cDeviceType {
   measure?: MeasureRule
   /** Measurement time for the current register settings, when it is not always `measure.delayUs`. */
   measureDelayUs?: (memory: Uint8Array) => number
+  /**
+   * The whole rule for the current register settings, when more than its time depends on them (a sensor with several
+   * continuous modes); null while nothing can be measured. `measure` is what the device starts with. The bridge
+   * starts a measurement with a rule that arrives after its trigger value from firmware 0.18.
+   */
+  measureRule?: (memory: Uint8Array) => MeasureRule | null
   params?: I2cParamDef[]
   /**
    * The part of the device that is more than memory, run by the app: given the conditions set by the user and the
@@ -423,6 +432,64 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     describe: describeIst8310
   },
   {
+    id: 'ist8308',
+    group: 'mag',
+    name: 'IST8308 magnetometer',
+    description:
+      'iSentek 3-axis compass with 14-bit output. Set the magnetic field along the three axes of the sensor. A single measurement the flight controller starts returns it after 5 ms; in a continuous mode the part measures on its own, 0.5 to 200 times a second as the mode says, 6.6 LSB/µT in the ±500 µT range and 13.2 in the ±200 µT range; reading the status or the data clears the data-ready bit, a result nobody read sets the data-skipped bit. CAD0 / CAD1 select the address (0x0C when left floating). The datasheet has no register map: the registers follow the ArduPilot and PX4 drivers. Bridge firmware 0.18.',
+    icon: 'explore',
+    kind: I2cKind.REGMAP,
+    addresses: [0x0c, 0x0d, 0x0e, 0x0f],
+    memSize: IST8308_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    defaultAccess: 'ro',
+    registers: IST8308_REGISTERS,
+    // Datasheet: power-on reset takes up to 50 ms. No clock stretching.
+    timing: { ...NO_DELAYS, powerOnUs: 50000 },
+    readClear: IST8308_READ_CLEAR,
+    writeClear: IST8308_WRITE_CLEAR,
+    measure: IST8308_MEASURE,
+    measureRule: ist8308MeasureRule,
+    params: [
+      // Past the ±500 µT of the sensor, so that the end of the range can be seen.
+      { key: 'fieldX', label: 'Field X', unit: 'µT', min: -600, max: 600, step: 0.1, initial: 20 },
+      { key: 'fieldY', label: 'Field Y', unit: 'µT', min: -600, max: 600, step: 0.1, initial: 0 },
+      { key: 'fieldZ', label: 'Field Z', unit: 'µT', min: -600, max: 600, step: 0.1, initial: 43 }
+    ],
+    behaviour: ist8308Behaviour,
+    describe: describeIst8308
+  },
+  {
+    id: 'mag3110',
+    group: 'mag',
+    name: 'MAG3110 magnetometer',
+    description:
+      'Freescale / NXP 3-axis compass, ±1000 µT at 0.1 µT per LSB. Set the magnetic field along the three axes of the sensor and the die temperature. In active mode the part measures on its own, 80 Hz down to 0.08 Hz as the data rate and oversampling say; in standby a triggered measurement gives one result. Reading the data clears the data-ready bits, a result nobody read sets the overwrite bits; the user offset registers are subtracted unless RAW is set. Address 0x0E (0x0F is the FXMS3110). Bridge firmware 0.18.',
+    icon: 'explore',
+    kind: I2cKind.REGMAP,
+    addresses: [0x0e, 0x0f],
+    memSize: MAG3110_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    defaultAccess: 'ro',
+    registers: MAG3110_REGISTERS,
+    // Datasheet: boot time 1.7 ms. The part can stretch the clock; how long is not given, so not by default.
+    timing: { ...NO_DELAYS, powerOnUs: 1700 },
+    readClear: MAG3110_READ_CLEAR,
+    measure: MAG3110_MEASURE,
+    measureRule: mag3110MeasureRule,
+    params: [
+      // Past the ±1000 µT of the sensor, so that the end of the range can be seen.
+      { key: 'fieldX', label: 'Field X', unit: 'µT', min: -1200, max: 1200, step: 0.1, initial: 20 },
+      { key: 'fieldY', label: 'Field Y', unit: 'µT', min: -1200, max: 1200, step: 0.1, initial: 0 },
+      { key: 'fieldZ', label: 'Field Z', unit: 'µT', min: -1200, max: 1200, step: 0.1, initial: 43 },
+      { key: 'temperature', label: 'Die temperature', unit: '°C', min: -40, max: 125, step: 1, initial: 25 }
+    ],
+    behaviour: mag3110Behaviour,
+    describe: describeMag3110
+  },
+  {
     id: 'qmc5883l',
     group: 'mag',
     name: 'QMC5883L magnetometer',
@@ -603,6 +670,31 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     ],
     behaviour: evoBehaviour,
     describe: describeEvo
+  },
+  {
+    id: 'gy_us42',
+    group: 'rangefinder',
+    name: 'GY-US42 sonar',
+    description:
+      'Ultrasonic rangefinder GY-US42 / GY-US42v2 in I2C mode, which speaks the protocol of the MaxBotix I2CXL sonars: the flight controller writes the command 0x51 and reads two bytes, the distance in centimetres. Set the distance of the target and the limits of the sensor; closer than the minimum reads the minimum, further than the maximum the maximum. There is no datasheet: the protocol follows the ArduPilot driver. Bridge firmware 0.9.',
+    icon: 'straighten',
+    kind: I2cKind.REGMAP,
+    addresses: [US42_ADDRESS],
+    memSize: US42_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    registerBytes: US42_REGISTER_BYTES,
+    defaultAccess: 'ro',
+    registers: US42_REGISTERS,
+    // Nothing is known about clock stretching or a start-up time.
+    timing: { ...NO_DELAYS },
+    params: [
+      { key: 'distanceCm', label: 'Distance', unit: 'cm', min: 0, max: 1000, step: 1, initial: 150 },
+      { key: 'minRangeCm', label: 'Minimum distance of the sensor', unit: 'cm', min: 0, max: 100, step: 1, initial: US42_MIN_CM },
+      { key: 'maxRangeCm', label: 'Maximum distance of the sensor', unit: 'cm', min: 100, max: 1000, step: 1, initial: US42_MAX_CM }
+    ],
+    behaviour: us42Behaviour,
+    describe: describeUs42
   }
 ]
 

@@ -72,6 +72,8 @@ export class I2cSimulator {
   private lastSeq = new Map<number, number>()
   /** Measurement time the bridge currently has, per address, for devices where it follows the registers. */
   private measureUs = new Map<number, number>()
+  /** The measure rule the bridge has for a device whose type works it out from the registers, as JSON. */
+  private measureRules = new Map<number, string>()
   /** Memory size the bridge gave each device; older firmware keeps less for some kinds. */
   private memSize = new Map<number, number>()
   private snapshots = new Map<string, I2cMemorySnapshot>()
@@ -474,6 +476,7 @@ export class I2cSimulator {
     if (type.measure?.clearAtStart && bridge.firmwareMinor < 8) throw new Error(`${type.name} needs bridge firmware 0.8 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     if (type.registerBytes && type.registerBytes > 1 && bridge.firmwareMinor < 9) throw new Error(`${type.name} needs bridge firmware 0.9 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     if ((type.measure?.repeat || type.measure?.overrunMask) && bridge.firmwareMinor < 13) throw new Error(`${type.name} needs bridge firmware 0.13 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
+    if (type.measureRule && bridge.firmwareMinor < 18) throw new Error(`${type.name} needs bridge firmware 0.18 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     const faulty = deviceFaults(d).noAnswer.count > 0
     if (faulty && bridge.firmwareMinor < 5) throw new Error(FAULTS_NEED_FIRMWARE(bridge.firmware))
     const added = await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: d.address, kind: type.kind, regAddrBytes: type.regAddrBytes, autoIncrement: type.autoIncrement, writePairs: type.writePairs, memSize: type.memSize, timing: d.timing }))
@@ -490,6 +493,7 @@ export class I2cSimulator {
     if (type.measure) {
       await client.request(Cmd.DEV_MEASURE, encodeMeasure(d.address, type.measure))
       this.measureUs.set(d.address, type.measure.delayUs)
+      this.measureRules.set(d.address, JSON.stringify(type.measure))
     }
     // What the device itself would have ready at power-on, so the first transaction already finds it.
     if (type.behaviour) {
@@ -551,6 +555,17 @@ export class I2cSimulator {
             await client.request(Cmd.DEV_MEASURE, encodeMeasure(d.address, { ...type.measure, delayUs }))
             if (gen !== this.generation || client !== this.client) return
             this.measureUs.set(d.address, delayUs)
+          }
+        }
+        // The master changed what the measurement itself is (another continuous mode, suspend): tell the bridge.
+        // It starts a measurement whose trigger value is in the register already.
+        if (type.measure && type.measureRule) {
+          const rule = type.measureRule(mem.data)
+          const key = JSON.stringify(rule)
+          if (key !== this.measureRules.get(d.address)) {
+            await client.request(Cmd.DEV_MEASURE, encodeMeasure(d.address, rule))
+            if (gen !== this.generation || client !== this.client) return
+            this.measureRules.set(d.address, key)
           }
         }
       }

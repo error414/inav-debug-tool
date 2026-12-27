@@ -25,6 +25,7 @@ import {
 import { pressureAltitudeM } from '@shared/bmp280'
 import { airspeedMs } from '@shared/ms4525'
 import { evoDistanceRaw, evoReadingText } from '@shared/terarangerEvo'
+import { us42DistanceRaw } from '@shared/gyUs42'
 import { decodeOledState } from '@shared/ssd1306'
 import type { McpSettings, McpStatus, PortInfo } from '@shared/types'
 import { LeaveDialog } from '../components/LeaveDialog'
@@ -249,7 +250,7 @@ function conditionsNote(device: I2cDeviceConfig, live: boolean): string | undefi
   if (type && !live && hasGenerators(type, device)) return undefined
   const p = type ? deviceParamsAt(type, device, Date.now()) : (device.params ?? {})
   if (device.type === 'bmp280' || device.type === 'bmp388' || device.type === 'bmp085' || device.type === 'bmp180') return `Standard atmosphere altitude at this pressure: ${pressureAltitudeM(p.pressureHpa ?? 1013.25).toFixed(0)} m`
-  if (device.type === 'ist8310' || device.type === 'qmc5883l' || device.type === 'ak8963') {
+  if (device.type === 'ist8310' || device.type === 'ist8308' || device.type === 'mag3110' || device.type === 'qmc5883l' || device.type === 'ak8963') {
     const [x, y, z] = [p.fieldX ?? 20, p.fieldY ?? 0, p.fieldZ ?? 43]
     return `Total field ${Math.hypot(x, y, z).toFixed(1)} µT (the Earth's field is 25-65 µT) · direction in the sensor's X-Y plane ${((Math.atan2(y, x) * 180) / Math.PI).toFixed(0)}°`
   }
@@ -266,6 +267,7 @@ function conditionsNote(device: I2cDeviceConfig, live: boolean): string | undefi
     return `INAV works in whole centimetres and takes 300 cm and more as out of range: this distance is ${cm < 300 ? `${cm} cm` : 'out of range'} for it.`
   }
   if (device.type === 'teraranger_evo') return `With these conditions the sensor reports: ${evoReadingText(evoDistanceRaw(p))}.`
+  if (device.type === 'gy_us42') return `With these conditions the sensor reports: ${us42DistanceRaw(p)} cm.`
   return undefined
 }
 

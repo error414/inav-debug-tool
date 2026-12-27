@@ -7,7 +7,7 @@ A desktop toolbox for debugging INAV. On startup you pick a mode:
 - **Debug log** – a standalone view of the firmware log (`MSP_DEBUGMSG`) with a single connection to the flight controller,
   an equivalent of `dbg-tool`.
 - **Device simulator** – simulates a peripheral connected to the flight controller: an **ADS-B receiver** on a UART,
-  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280, BMP388, BMP085 or BMP180 barometer, an IST8310, QMC5883L or AK8963 (the one inside an MPU-9250) compass, an MS4525DO airspeed sensor, a VL53L0X or VL53L1X laser rangefinder, an LM75 temperature sensor, a TeraRanger Evo rangefinder) through an ESP32 bridge.
+  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280, BMP388, BMP085 or BMP180 barometer, an IST8310, IST8308, MAG3110, QMC5883L or AK8963 (the one inside an MPU-9250) compass, an MS4525DO airspeed sensor, a VL53L0X or VL53L1X laser rangefinder, an LM75 temperature sensor, a TeraRanger Evo rangefinder, a GY-US42 sonar) through an ESP32 bridge.
 
 ```
 INAV Configurator  ──TCP/UDP──►  MSP pass-through  ──COM port──►  Flight controller
@@ -225,6 +225,53 @@ simulated: the continuous modes (8 Hz, 100 Hz) and the external trigger mode –
 self test, DOR, the data lock between reading the data and `ST2`, the wrap of the register pointer, `I2CDIS`, the DRDY
 pin and noise.
 
+**IST8308** (address 0x0C, or 0x0D-0x0F by the `CAD0` / `CAD1` pins): iSentek 3-axis compass with 14-bit output. Set
+the magnetic field along the three axes of the sensor in µT. The part starts in standby. A single measurement
+(`CNTL2 = 0x01`) ends after 5 ms with the result in the data registers, DRDY set and the mode back at standby. In a
+continuous mode the part measures on its own: `CNTL2` = 0x02 10 Hz, 0x04 20 Hz, 0x06 50 Hz, 0x08 100 Hz, 0x0A 200 Hz,
+0x0B 8 Hz, 0x0C 1 Hz, 0x0D 0.5 Hz; every result sets DRDY, and DOR when the one before was not read. Reading the
+status or a data register clears both. The scale follows `CNTL4`: 6.6 LSB/µT in the ±500 µT range, 13.2 LSB/µT in the
+±200 µT range; a field past the range stops at its end. With 16 samples of oversampling (`OSRCNTL`) a measurement
+takes 10 ms, with 32 samples 20 ms, and a continuous mode that asks for more gives a result as fast as that allows.
+`STR = 0x40` inverts the polarity of the three axes (self test), `ACTR = 0x02` is suspend mode, in which nothing is
+measured, and a soft reset (`SRST` in `CNTL3`) takes the part to standby with the write itself. The bridge times and
+does all of that; the app keeps the next result ready, finishes the reset and tells the bridge what the mode in
+`CNTL2` means. A continuous mode has one of eight codes and periods, so its rule goes to the bridge when the app sees
+the code, about 50 ms after the flight controller wrote it, and the bridge starts measuring with the rule: this needs
+bridge firmware 0.18. The first result of a continuous mode is that much later than on the real part.
+Where it comes from: the datasheet (iSentek, version 2.0) has no register map. From it are the addresses, the 14
+bits, the two ranges with their sensitivities, the data rates, `OSRCNTL` at 0x41 and the 50 ms of the power-on reset;
+from version 1.8 of the datasheet the modes: `STAT` at 0x10 with DRDY that a read of the status or the data clears,
+the single measurement that returns `CNTL2[4:0]` to 0, suspend through `ACTR` (0x20), the self test through `STR`
+(0x0C). The rest follows the open-source drivers of ArduPilot and PX4, which agree with each other: `WAI` at 0x00
+reads 0x08, DRDY is bit 0 and DOR bit 1, the data are in 0x11-0x16 (X, Y, Z, low byte first), `CNTL1`-`CNTL4` at
+0x30, 0x31, 0x32 and 0x34, the codes of the continuous modes, soft reset in bit 0 of `CNTL3`, the range in bit 0 of
+`CNTL4`, the bits of `OSRCNTL`. No code of INAV was used. Assumed, because none of them says: the measurement times
+(what the highest data rate of an oversampling leaves), reset values of 0x00, how DOR behaves and that the output
+stops at the end of the range. Not simulated: the self test mode of `CNTL2` (0x10), the noise suppression filter,
+temperature compensation, the DRDY pin, the RSTN pin and noise.
+
+**MAG3110** (address 0x0E; 0x0F is the FXMS3110): Freescale / NXP 3-axis compass, ±1000 µT at 0.1 µT/LSB, 16-bit
+output with the high byte first. Set the magnetic field along the three axes of the sensor in µT and the die
+temperature (`DIE_TEMP`, -40 to 125 °C). The part starts in standby. In active mode (`AC` in `CTRL_REG1`) it measures
+on its own at the rate of `DR` and `OS`: 80 Hz, halved by every step of either, down to 0.08 Hz (periods over 10 s are
+10 s). In standby `TM` triggers one measurement, after which `TM` is 0 again; it takes 12.5 ms with 16 samples at the
+highest ADC rate, 100 ms with 128. Every result sets `XDR`, `YDR`, `ZDR` and `ZYXDR` in `DR_STATUS`, and the four
+overwrite bits when the one before was not read; reading the high byte of an axis clears the two bits of that axis.
+The user offsets (`OFF_X/Y/Z`, 15 bits, bit 0 of the low bytes always 0) are subtracted from the output unless `RAW`
+is set in `CTRL_REG2`; `SYSMOD` says standby (0), active with raw (1) or with corrected data (2); `Mag_RST` clears
+itself and `AUTO_MRST_EN` reads 0. The bridge times and does the measurements and the status bits; the rule for the
+active mode is in place from the start, so that mode starts with the write of the flight controller. A triggered
+measurement starts when the app has seen `TM`, about 50 ms later, with the rule it sends then (bridge firmware 0.18).
+All of this is from the datasheet (MAG3110, Rev. 9.2); the ArduPilot driver was read only for how a flight controller
+uses the part (`CTRL_REG1 = 0x01`, `CTRL_REG2 = 0xA0`, `DR_STATUS`, then the six data bytes), and no code of INAV was
+used. Assumed, because the datasheet does not say: that `TM` reads 0 after the measurement, how long a triggered
+measurement takes (the samples at the ADC rate of table 32), that a field past the full scale stops at its end, and a
+zero-flux offset of 0. Simplified: `ZYXDR` and `ZYXOW` go with the read of `OUT_Z_MSB`, the last high byte of a burst
+read, not when all three were read. Not simulated: fast read (`FR`: the low bytes are not skipped), `TM` in active
+mode, the data registers that update only after `OUT_X_MSB` was read, `CTRL_REG1` that can be changed in standby only,
+the turn-on time of 25 ms, clock stretching (set it in the timing of the device), the INT1 pin and noise.
+
 **MS4525DO** (addresses 0x28 / 0x36 / 0x46): the usual I2C airspeed sensor (±1 psi, output type A). It has no
 registers: every read returns the latest sample, two bytes of status and 14-bit pressure, then two bytes with the
 11-bit temperature. Set the differential pressure in Pa (positive = airflow, the way flight controller drivers count
@@ -282,6 +329,18 @@ an I2C answer covers (taken as the two distance bytes), what follows 0xA1, and t
 versions (the maximum is 60 m by default, the minimum of 0.5 m an example). A new address sent with `0xA2` is shown
 but not taken over, and the 500 µs between trigger and read are not enforced.
 
+**GY-US42 sonar** (address 0x70): the ultrasonic rangefinder GY-US42 / GY-US42v2 in its I2C mode, which speaks the
+protocol of the MaxBotix I2CXL sonars. The flight controller writes the one byte `0x51` (take range reading) and reads
+two bytes: the distance in centimetres, high byte first. Set the distance of the target and the minimum and maximum
+distance of the sensor (20 cm and 720 cm by default); a target closer than the minimum reads the minimum, one further
+away the maximum. A command byte is a register address with two bytes behind it, as on the TeraRanger Evo (bridge
+firmware 0.9). There is no datasheet for the module: address, command, the two bytes and their order follow the
+ArduPilot driver (`AP_RangeFinder_MaxsonarI2CXL`) and the article "Interfacing the GY-US42v2 sonar" by Yoctopuce,
+which also gives the 65 ms of a measurement and the range; no code of INAV was used. Assumed: the limits behave as
+above, a read before the first command returns 0, other command bytes are acknowledged and answered with 0. Not
+simulated: the time of a measurement – a read gives the current distance at once, also without a new command –, and
+the serial and pulse modes of the module.
+
 **Bus log** lists every transaction the bridge sees, including addresses nobody answers – useful for finding out
 what the flight controller is looking for.
 
@@ -311,7 +370,7 @@ device memory whenever the flight controller has changed it, and applies the mem
 happen on time is left to the bridge: `measure` (a register write starts a measurement that ends after a set time
 with a result, a mode change and a ready bit) and `readClear` (status bits a read clears), see `src/shared/ist8310.ts`; `writeClear` (status bits a register write
 clears) and `pageRegister` (a register that selects one of several pages of registers), see `src/shared/vl53l0x.ts` (in `src/shared/bmp085.ts` the page register is the command register, so that one set of result registers returns what the command asked for); `registerBytes` (several bytes behind every register address), see `src/shared/lm75.ts`, also for a sensor that takes a command byte and answers in the next read, see `src/shared/terarangerEvo.ts`; a `measure` with `repeat` and `overrunMask` (a sensor that measures on its own
-in a continuous mode and flags results nobody read), see `src/shared/qmc5883l.ts`.
+in a continuous mode and flags results nobody read), see `src/shared/qmc5883l.ts`; `measureRule` (the whole rule worked out from the registers, for a sensor with several continuous modes; the bridge starts a measurement with a rule that comes after its trigger value, firmware 0.18), see `src/shared/ist8308.ts` and `src/shared/mag3110.ts`.
 
 ### UDP and INAV Configurator on the same computer
 
@@ -405,7 +464,7 @@ in the top bar; the app remembers it across restarts.
 | `src/renderer/src/adsb/` | simulator UI: map (Leaflet), aircraft list, form |
 | `firmware/` | ESP32 firmware of the I2C bridge (PlatformIO), its tests and PC build |
 | `src/shared/i2cBridge.ts` | UART protocol of the bridge: framing, payloads, request / response client, bus trace decoder |
-| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/bmp085.ts`, `src/shared/bmp388.ts`, `src/shared/ist8310.ts`, `src/shared/qmc5883l.ts`, `src/shared/ak8963.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/vl53l1x.ts`, `src/shared/lm75.ts`, `src/shared/terarangerEvo.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, BMP085 / BMP180, BMP388, IST8310, QMC5883L, AK8963 (MPU-9250), MS4525DO, VL53L0X, VL53L1X, LM75 and TeraRanger Evo models |
+| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/bmp085.ts`, `src/shared/bmp388.ts`, `src/shared/ist8310.ts`, `src/shared/ist8308.ts`, `src/shared/mag3110.ts`, `src/shared/qmc5883l.ts`, `src/shared/ak8963.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/vl53l1x.ts`, `src/shared/lm75.ts`, `src/shared/terarangerEvo.ts`, `src/shared/gyUs42.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, BMP085 / BMP180, BMP388, IST8310, QMC5883L, AK8963 (MPU-9250), MS4525DO, VL53L0X, VL53L1X, LM75 and TeraRanger Evo models |
 | `src/main/i2cSim.ts` | I2C simulator: configures the bridge, mirrors device memory, passes on memory writes |
 | `src/renderer/src/i2c/` | I2C simulator UI: device list, virtual display, I/O expander pins, sensor conditions and registers, timing, bus log |
 | `src/renderer/src/components/` | UI (Material Design 3) |

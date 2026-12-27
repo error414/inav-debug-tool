@@ -322,6 +322,23 @@ ENGINE_FN void Engine::serviceOp() {
     memcpy(op->dst, op->src, op->len);
     hal::work(40 + op->len);  // the longest thing the idle loop does in one piece: about 0.6 us for 64 bytes
     if (d) d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  } else if (op->type == OP_MEASURE) {
+    Device* d = op->dev;
+    memcpy(op->dst, op->src, op->len);
+    hal::work(60 + op->len);
+    // A rule that comes after its trigger value (firmware 0.18): the PC describes what the mode in the register
+    // means only once it has seen it, e.g. which of several continuous modes with which period. The master wrote
+    // that mode before and is not going to write it again, so the measurement starts here. One that is running
+    // goes on in its rhythm, with the new rule from its next end.
+    const Measure& ms = d->measure;
+    if (ms.enabled && !d->measPending && (d->mem[ms.trigReg] & ms.trigMask) == ms.trigValue) {
+      if (ms.clearAtStart && (d->mem[ms.clearReg] & ms.clearMask)) {
+        d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
+        d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+      }
+      measureStart(d);
+    }
   } else if (op->type == OP_ONLINE) {
     Device* d = op->dev;
     d->online = op->flag;

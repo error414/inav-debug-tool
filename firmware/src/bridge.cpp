@@ -464,7 +464,8 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
         ms.delay = (uint64_t)delayUs * hal::TICKS_PER_US;
       }
       Op op;
-      op.type = OP_COPY;
+      op.type = OP_MEASURE;
+      op.dev = d;
       op.dst = (uint8_t*)&d->measure;
       op.src = (const uint8_t*)&ms;
       op.len = sizeof(Measure);

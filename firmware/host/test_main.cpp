@@ -508,6 +508,63 @@ static void testRepeatingMeasurement() {
       break;
     }
   }
+
+  // A rule that comes after its trigger value (firmware 0.18): a sensor with several continuous modes, where the
+  // PC can only say what a mode means once it has seen it in the register. The master writes mode 2, which the
+  // rule in place (mode 1) does not know: the measurement that was running is called off and nothing new starts.
+  CHECK(bus.write(0x0D, {0x09, 0x02}).ok);
+  wait(1.5);
+  take();
+  wait(2.5);
+  CHECK(status() == 0x00);
+  // Then the rule for mode 2 arrives, and with it the measurement starts: the first result one period later.
+  Bytes mode2 = ms;
+  mode2[4] = 0x02;
+  CHECK(memWrite(0x0D, 0x100, {9, 9, 9, 9, 9, 9, 0x00, 0, 0}) == ST_OK);
+  uint64_t sent = bus.ticks();
+  CHECK(request(CMD_DEV_MEASURE, mode2).status == ST_OK);
+  for (;;) {
+    const sim::Result s = bus.read(0x0D, {0x06}, 1);
+    if (s.endTick < sent + period) CHECK(!(s.data[0] & 1));
+    if ((s.data[0] & 1) || s.startTick > sent + 3 * period) {
+      CHECK(s.data[0] & 1);
+      break;
+    }
+  }
+  r = take();
+  CHECK(Bytes(r.data.begin(), r.data.begin() + 6) == Bytes({9, 9, 9, 9, 9, 9}));
+  // The same rule once more while it runs (the PC changing nothing but, say, the period) restarts nothing: the
+  // results keep coming, and the one that was not taken is flagged.
+  CHECK(request(CMD_DEV_MEASURE, mode2).status == ST_OK);
+  wait(2.5);
+  CHECK(status() == 0x05);
+  // A single measurement works the same way: mode 3 written under the rule for mode 2 starts nothing, the rule
+  // for it does: one result, the mode back to 0, and no second one.
+  CHECK(bus.write(0x0D, {0x09, 0x03}).ok);
+  wait(1.5);
+  take();
+  wait(2.5);
+  CHECK(status() == 0x00);
+  Bytes single(ms.begin(), ms.begin() + 23);
+  single[4] = 0x03;
+  single[9] = 0x09;
+  single[11] = 0x03;
+  CHECK(memWrite(0x0D, 0x100, {4, 4, 4, 4, 4, 4, 0x00, 0, 0}) == ST_OK);
+  sent = bus.ticks();
+  CHECK(request(CMD_DEV_MEASURE, single).status == ST_OK);
+  for (;;) {
+    const sim::Result s = bus.read(0x0D, {0x06}, 1);
+    if (s.endTick < sent + period) CHECK(!(s.data[0] & 1));
+    if ((s.data[0] & 1) || s.startTick > sent + 3 * period) {
+      CHECK(s.data[0] & 1);
+      break;
+    }
+  }
+  CHECK(memRead(0x0D, 0x09, 1).data == Bytes({0x00}));
+  r = take();
+  CHECK(Bytes(r.data.begin(), r.data.begin() + 6) == Bytes({4, 4, 4, 4, 4, 4}));
+  wait(2.5);
+  CHECK(status() == 0x00);
   CHECK(request(CMD_DEV_REMOVE, {0x0D}).status == ST_OK);
 }
 

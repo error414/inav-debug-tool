@@ -36,9 +36,12 @@ import { BMP085_CMD_TEMPERATURE, BMP085_MEM_SIZE, BMP085_PAGES, BMP085_PRESSURE_
 import { decodeIst8310, IST8310_NEXT, IST8310_REG, ist8310Behaviour, ist8310Raw } from '@shared/ist8310'
 import { BMP388_CALIBRATION, BMP388_NEXT, BMP388_REG, bmp388Behaviour, bmp388CalibrationBytes, bmp388Compensate, bmp388MeasureUs, bmp388Raw, decodeBmp388, describeBmp388 } from '@shared/bmp388'
 import { AK8963_ASA, AK8963_NEXT, AK8963_REG, ak8963Adjustment, ak8963Behaviour, ak8963Raw, decodeAk8963, describeAk8963 } from '@shared/ak8963'
+import { decodeIst8308, describeIst8308, IST8308_NEXT, IST8308_REG, ist8308Behaviour, ist8308MeasureRule, ist8308MeasureUs, ist8308Raw } from '@shared/ist8308'
+import { decodeMag3110, describeMag3110, MAG3110_NEXT, MAG3110_REG, mag3110Behaviour, mag3110MeasureRule, mag3110PeriodUs, mag3110Raw, mag3110RateHz, mag3110TriggeredUs, mag3110UserOffset } from '@shared/mag3110'
 import { decodeQmc5883l, QMC5883L_NEXT, QMC5883L_REG, qmc5883lBehaviour, qmc5883lPeriodUs, qmc5883lRaw } from '@shared/qmc5883l'
 import { airspeedMs, decodeMs4525, ms4525Behaviour, ms4525PressureRaw, ms4525TemperatureRaw } from '@shared/ms4525'
 import { decodeLm75, lm75Behaviour, lm75Raw, lm75Temperature } from '@shared/lm75'
+import { decodeUs42, describeUs42, US42_ANSWER, us42Behaviour, us42DistanceRaw } from '@shared/gyUs42'
 import { decodeEvo, describeEvo, EVO_CMD, EVO_MEM_SIZE, evoAnswer, evoBehaviour, evoCrc8, evoDistanceRaw } from '@shared/terarangerEvo'
 import { decodeOledState, decodeSsd1306State, renderOled, renderSsd1306, SSD1306_HEIGHT, SSD1306_WIDTH } from '@shared/ssd1306'
 import { decodeVl53l0x, VL53L0X_NEXT, VL53L0X_REG, vl53l0xBehaviour, vl53l0xBudgetUs, vl53l0xRangeRaw, vl53l0xResult } from '@shared/vl53l0x'
@@ -252,9 +255,9 @@ describe('device definitions', () => {
     expect(groups.map((g) => [g.id, g.types.map((t) => t.id)])).toEqual([
       ['display', ['ssd1306', 'sh1106', 'sh1107']],
       ['baro', ['bmp280', 'bmp085', 'bmp180', 'bmp388']],
-      ['mag', ['ist8310', 'qmc5883l', 'ak8963']],
+      ['mag', ['ist8310', 'ist8308', 'mag3110', 'qmc5883l', 'ak8963']],
       ['airspeed', ['ms4525']],
-      ['rangefinder', ['vl53l0x', 'vl53l1x', 'teraranger_evo']],
+      ['rangefinder', ['vl53l0x', 'vl53l1x', 'teraranger_evo', 'gy_us42']],
       ['temperature', ['lm75']],
       ['io', ['pcf8574']]
     ])
@@ -1000,6 +1003,274 @@ describe('IST8310', () => {
   })
 })
 
+describe('IST8308', () => {
+  const ist = deviceType('ist8308')!
+  const field = { fieldX: 15, fieldY: -30, fieldZ: 45 }
+  const settle = (mem: Uint8Array, params: Record<string, number> = field): number => {
+    for (let round = 0; round < 5; round++) {
+      const writes = ist8308Behaviour(params, mem)
+      if (!writes.length) return round
+      for (const w of writes) mem.set(w.bytes, w.offset)
+    }
+    throw new Error('the behaviour never settles')
+  }
+  const next = (mem: Uint8Array): number[] => Array.from(mem.subarray(IST8308_NEXT, IST8308_NEXT + 6))
+  const le16 = (values: number[]): number[] => values.flatMap((v) => [v & 0xff, (v >> 8) & 0xff])
+
+  it('scales 6.6 or 13.2 LSB per µT and stops at the dynamic range', () => {
+    expect([ist8308Raw(15, false), ist8308Raw(-30, false), ist8308Raw(15, true), ist8308Raw(-30, true)]).toEqual([99, -198, 198, -396])
+    // 14 bits are enough for both ranges.
+    expect([ist8308Raw(600, false), ist8308Raw(-600, false), ist8308Raw(600, true), ist8308Raw(-250, true)]).toEqual([3300, -3300, 2640, -2640])
+  })
+
+  it('starts in standby with its id, on the address of floating address pins', () => {
+    const mem = buildResetImage(ist)
+    expect(mem[IST8308_REG.WAI]).toBe(0x08)
+    expect(decodeIst8308(mem)).toEqual({ x: 0, y: 0, z: 0, mode: 0, odrHz: null, range200: false, lsbPerUt: 6.6, osrXz: 1, osrY: 1, dataReady: false, overrun: false, suspended: false, selfTest: false, softReset: false })
+    expect(newI2cDevice(ist, []).address).toBe(0x0c)
+    expect([ist.group, ist.timing.powerOnUs]).toEqual(['mag', 50000])
+    const mask = buildWriteMask(ist)
+    expect([0x00, 0x0c, 0x10, 0x11, 0x16, 0x20, 0x30, 0x31, 0x32, 0x33, 0x34, 0x40, 0x41, IST8308_NEXT].map((r) => mask[r])).toEqual([0, 0xff, 0, 0, 0, 0xff, 0xff, 0x1f, 0xff, 0, 0xff, 0xff, 0xff, 0])
+  })
+
+  it('starts with the rule for a single measurement and leaves the flags to the bridge', () => {
+    expect(ist.measure).toEqual({
+      trigger: { register: 0x31, mask: 0x1f, value: 1 },
+      delayUs: 5000,
+      clear: { register: 0x31, mask: 0x1f },
+      set: { register: 0x10, mask: 0x01 },
+      copy: { to: 0x11, from: 0x100, length: 6 }
+    })
+    // Reading the status clears DRDY too, as the datasheet says.
+    expect(ist.readClear).toEqual([{ first: 0x10, last: 0x16, target: 0x10, mask: 0x03 }])
+    expect(ist.writeClear).toEqual([
+      { register: 0x32, mask: 0x01, target: 0x31, targetMask: 0xff },
+      { register: 0x32, mask: 0x01, target: 0x10, targetMask: 0xff }
+    ])
+    expect(ist.measureRule!(buildResetImage(ist))).toEqual(ist.measure)
+  })
+
+  it('gives the bridge the rule for the mode in CNTL2', () => {
+    const mem = buildResetImage(ist)
+    const rule = (cntl2: number, osr = 0x00): ReturnType<typeof ist8308MeasureRule> => ((mem[IST8308_REG.CNTL2] = cntl2), (mem[IST8308_REG.OSRCNTL] = osr), ist8308MeasureRule(mem))
+    // Every continuous mode: its own trigger value and period, DRDY with every result, DOR for one nobody read.
+    expect(rule(0x08)).toEqual({
+      trigger: { register: 0x31, mask: 0x1f, value: 0x08 },
+      delayUs: 10000,
+      clear: { register: 0x10, mask: 0 },
+      set: { register: 0x10, mask: 0x01 },
+      copy: { to: 0x11, from: 0x100, length: 6 },
+      repeat: true,
+      overrunMask: 0x02
+    })
+    expect([0x02, 0x04, 0x06, 0x08, 0x0a, 0x0b, 0x0c, 0x0d].map((mode) => [rule(mode)!.trigger.value, rule(mode)!.delayUs])).toEqual([[0x02, 100000], [0x04, 50000], [0x06, 20000], [0x08, 10000], [0x0a, 5000], [0x0b, 125000], [0x0c, 1000000], [0x0d, 2000000]])
+    // 16 samples are good for 100 Hz, 32 for 50 Hz, on whichever axis: a faster mode measures as fast as it can.
+    expect([rule(0x0a, 0x1b)!.delayUs, rule(0x0a, 0x24)!.delayUs, rule(0x0a, 0x05)!.delayUs, rule(0x0a, 0x28)!.delayUs, rule(0x06, 0x2d)!.delayUs, rule(0x02, 0x2d)!.delayUs]).toEqual([5000, 10000, 20000, 20000, 20000, 100000])
+    expect([0x00, 0x1b, 0x24, 0x2d].map((osr) => ((mem[IST8308_REG.OSRCNTL] = osr), ist8308MeasureUs(mem)))).toEqual([5000, 5000, 10000, 20000])
+    // Standby, the single measurement and what is not a continuous mode: the single rule, with the time of the oversampling.
+    for (const mode of [0x00, 0x01, 0x03, 0x10]) expect(rule(mode, 0x24)).toEqual({ ...ist.measure!, delayUs: 10000 })
+    // Suspend: nothing is measured, whatever CNTL2 says.
+    mem[IST8308_REG.ACTR] = 0x02
+    expect([rule(0x01), rule(0x08)]).toEqual([null, null])
+    expect(Array.from(encodeMeasure(0x0c, null))).toEqual([0x0c])
+  })
+
+  it('keeps the result of the next measurement ready, in the scale of the dynamic range', () => {
+    const mem = buildResetImage(ist)
+    expect(settle(mem)).toBe(1)
+    expect(next(mem)).toEqual(le16([99, -198, 297]))
+    // Measuring, data ready or skipped: all of that is the bridge's business.
+    mem[IST8308_REG.CNTL2] = 0x08
+    mem[IST8308_REG.STAT] = 0x03
+    expect(settle(mem)).toBe(0)
+    mem[IST8308_REG.CNTL4] = 0x01
+    expect(settle(mem)).toBe(1)
+    expect(next(mem)).toEqual(le16([198, -396, 594]))
+    expect(settle(mem, { fieldX: 600, fieldY: -600, fieldZ: 0.1 })).toBe(1)
+    expect(next(mem)).toEqual(le16([2640, -2640, 1]))
+    mem[IST8308_REG.STR] = 0x40
+    settle(mem)
+    expect(next(mem)).toEqual(le16([-198, 396, -594]))
+  })
+
+  it('finishes a soft reset: registers back to 0x00, SRST cleared last', () => {
+    const mem = buildResetImage(ist)
+    settle(mem)
+    mem.set([0x03, ...next(mem)], IST8308_REG.STAT)
+    for (const [register, value] of [[0x0c, 0x40], [0x20, 0x02], [0x30, 0x60], [0x34, 0x01], [0x40, 0x03], [0x41, 0x24]]) mem[register] = value
+    mem[IST8308_REG.CNTL3] = 0x09
+    const writes = ist8308Behaviour(field, mem)
+    expect(writes.at(-1)).toEqual({ offset: 0x32, bytes: [0x00] })
+    settle(mem)
+    const fresh = buildResetImage(ist)
+    settle(fresh)
+    expect(Array.from(mem)).toEqual(Array.from(fresh))
+    mem[IST8308_REG.CNTL3] = 0x01
+    expect(ist8308Behaviour(field, mem)).toEqual([{ offset: 0x32, bytes: [0x00] }])
+  })
+
+  it('says in words what the registers hold', () => {
+    const mem = buildResetImage(ist)
+    expect(Object.fromEntries(describeIst8308(mem))).toMatchObject({ Mode: 'standby', 'Dynamic range': '±500 µT, 6.6 LSB/µT', 'A result every': 'only when a measurement is started' })
+    mem[IST8308_REG.CNTL2] = 0x0a
+    mem[IST8308_REG.OSRCNTL] = 0x24
+    settle(mem)
+    mem.set([0x03, ...next(mem)], IST8308_REG.STAT)
+    expect(Object.fromEntries(describeIst8308(mem))).toMatchObject({
+      Mode: 'continuous, 200 Hz',
+      'Oversampling X/Z · Y': '16 · 16',
+      'A result every': '10 ms (the oversampling does not allow the data rate)',
+      'Data ready': 'yes, not read yet',
+      'Data skipped (DOR)': 'yes: results were replaced before they were read',
+      X: '99 = 15.0 µT',
+      'The flight controller reads': '56.1 µT in total (0.561 G)'
+    })
+    mem[IST8308_REG.ACTR] = 0x02
+    expect(Object.fromEntries(describeIst8308(mem)).Mode).toBe('suspend (nothing is measured)')
+  })
+})
+
+describe('MAG3110', () => {
+  const mag = deviceType('mag3110')!
+  const field = { fieldX: 15, fieldY: -30, fieldZ: 45, temperature: 31 }
+  const settle = (mem: Uint8Array, params: Record<string, number> = field): number => {
+    for (let round = 0; round < 5; round++) {
+      const writes = mag3110Behaviour(params, mem)
+      if (!writes.length) return round
+      for (const w of writes) mem.set(w.bytes, w.offset)
+    }
+    throw new Error('the behaviour never settles')
+  }
+  const next = (mem: Uint8Array): number[] => Array.from(mem.subarray(MAG3110_NEXT, MAG3110_NEXT + 6))
+  const be16 = (values: number[]): number[] => values.flatMap((v) => [(v >> 8) & 0xff, v & 0xff])
+
+  it('scales 0.1 µT per LSB, stops at ±1000 µT and subtracts the user offset without clipping', () => {
+    expect([mag3110Raw(15), mag3110Raw(-30), mag3110Raw(0.04), mag3110Raw(1200), mag3110Raw(-1200)]).toEqual([150, -300, 0, 10000, -10000])
+    // Datasheet: with the user offset the output goes to ±20000 (±30000 with the zero-flux offset of a real part).
+    expect([mag3110Raw(15, 100), mag3110Raw(1200, -10000), mag3110Raw(-1200, 10000)]).toEqual([50, 20000, -20000])
+  })
+
+  it('has the output rates of table 32 and the time of a triggered measurement', () => {
+    // CTRL_REG1: DR in bits 5-7, OS in bits 3-4. 80 Hz, halved by every step of either.
+    expect([0x00, 0x08, 0x18, 0x20, 0x38, 0x60, 0x80, 0xc8, 0xf8].map(mag3110RateHz)).toEqual([80, 40, 10, 40, 5, 10, 5, 0.625, 0.078125])
+    expect([0x00, 0x01, 0x18, 0x60, 0xc9, 0xe0, 0xf8].map(mag3110PeriodUs)).toEqual([12500, 12500, 100000, 100000, 1600000, 1600000, 10000000])
+    // Samples at the ADC rate, which does not go below 80 Hz: from DR = 4 on only OS counts.
+    expect([0x02, 0x1a, 0x22, 0x82, 0xe2, 0xfa].map(mag3110TriggeredUs)).toEqual([12500, 100000, 25000, 200000, 200000, 1600000])
+  })
+
+  it('starts in standby with its id, on the one address the part has', () => {
+    const mem = buildResetImage(mag)
+    expect(mem[MAG3110_REG.WHO_AM_I]).toBe(0xc4)
+    expect(decodeMag3110(mem)).toEqual({ x: 0, y: 0, z: 0, active: false, triggered: false, fastRead: false, rateHz: 80, samples: 16, raw: false, userOffset: [0, 0, 0], dataReady: false, overwritten: false, temperature: 0, sysmod: 0 })
+    expect([newI2cDevice(mag, []).address, mag.addresses, mag.group, mag.timing.powerOnUs]).toEqual([0x0e, [0x0e, 0x0f], 'mag', 1700])
+    // Status, data, id, mode and temperature are read only; bit 0 of the offset low bytes is always 0; of CTRL_REG2
+    // only RAW and Mag_RST are kept (AUTO_MRST_EN is write only and reads 0).
+    const mask = buildWriteMask(mag)
+    expect(Array.from(mask.subarray(0, 0x13))).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe, 0xff, 0xfe, 0xff, 0xfe, 0, 0xff, 0x30, 0])
+    expect(mask[MAG3110_NEXT]).toBe(0)
+  })
+
+  it('leaves the measurements and the status bits to the bridge', () => {
+    expect(mag.measure).toEqual({
+      trigger: { register: 0x10, mask: 0x01, value: 0x01 },
+      delayUs: 12500,
+      clear: { register: 0x10, mask: 0 },
+      set: { register: 0x00, mask: 0x0f },
+      copy: { to: 0x01, from: 0x100, length: 6 },
+      overrunMask: 0xf0,
+      repeat: true
+    })
+    // Each high byte clears the two bits of its axis; the bits for all axes go with the last one.
+    expect(mag.readClear).toEqual([
+      { first: 0x01, last: 0x01, target: 0x00, mask: 0x11 },
+      { first: 0x03, last: 0x03, target: 0x00, mask: 0x22 },
+      { first: 0x05, last: 0x05, target: 0x00, mask: 0xcc }
+    ])
+    expect(0x11 | 0x22 | 0xcc).toBe(0xff)
+  })
+
+  it('gives the bridge the rule for what CTRL_REG1 asks for', () => {
+    const mem = buildResetImage(mag)
+    const rule = (ctrl: number): ReturnType<typeof mag3110MeasureRule> => ((mem[MAG3110_REG.CTRL_REG1] = ctrl), mag3110MeasureRule(mem))
+    // Standby and active: the rule of the active mode, with the period of DR and OS; it waits for AC.
+    expect(rule(0x00)).toEqual(mag.measure)
+    expect(mag.measureRule!(buildResetImage(mag))).toEqual(mag.measure)
+    expect([0x01, 0x18, 0x19, 0xc9, 0x03].map((ctrl) => [rule(ctrl).repeat, rule(ctrl).trigger.mask, rule(ctrl).delayUs])).toEqual([[true, 1, 12500], [true, 1, 100000], [true, 1, 100000], [true, 1, 1600000], [true, 1, 12500]])
+    // TM in standby: one measurement, TM back to 0, standby as before. The datasheet example: 0b00011010.
+    expect(rule(0x1a)).toEqual({
+      trigger: { register: 0x10, mask: 0x03, value: 0x02 },
+      delayUs: 100000,
+      clear: { register: 0x10, mask: 0x02 },
+      set: { register: 0x00, mask: 0x0f },
+      copy: { to: 0x01, from: 0x100, length: 6 },
+      overrunMask: 0xf0
+    })
+    expect(Array.from(encodeMeasure(0x0e, rule(0x1a))).length).toBe(25)
+  })
+
+  it('keeps the next result, the mode and the temperature where they belong', () => {
+    const mem = buildResetImage(mag)
+    expect(settle(mem)).toBe(1)
+    expect(next(mem)).toEqual(be16([150, -300, 450]))
+    expect([mem[MAG3110_REG.SYSMOD], mem[MAG3110_REG.DIE_TEMP]]).toEqual([0, 31])
+    // Measuring, data ready or overwritten: all of that is the bridge's business.
+    mem[MAG3110_REG.DR_STATUS] = 0xff
+    expect(settle(mem)).toBe(0)
+    // Active with corrected data is mode 2, with raw data mode 1.
+    mem[MAG3110_REG.CTRL_REG1] = 0x01
+    settle(mem)
+    expect(mem[MAG3110_REG.SYSMOD]).toBe(2)
+    mem[MAG3110_REG.CTRL_REG2] = 0x20
+    settle(mem)
+    expect(mem[MAG3110_REG.SYSMOD]).toBe(1)
+    // The user offset: 15 bits in bits 15-1. 100 counts are 0x00C8, -200 counts 0xFE70.
+    mem.set([0x00, 0xc8, 0xfe, 0x70, 0x00, 0x00], MAG3110_REG.OFF_X_MSB)
+    expect([0, 1, 2].map((axis) => mag3110UserOffset(mem, axis))).toEqual([100, -200, 0])
+    expect(settle(mem)).toBe(0)
+    mem[MAG3110_REG.CTRL_REG2] = 0x00
+    expect(settle(mem)).toBe(1)
+    expect(next(mem)).toEqual(be16([50, -100, 450]))
+    expect(mem[MAG3110_REG.SYSMOD]).toBe(2)
+    // The end of the range, and of the temperature sensor.
+    settle(mem, { fieldX: 1200, fieldY: -1200, fieldZ: 0, temperature: -55 })
+    expect(next(mem)).toEqual(be16([9900, -9800, 0]))
+    expect(decodeMag3110(mem).temperature).toBe(-40)
+    settle(mem, { ...field, temperature: 140 })
+    expect(decodeMag3110(mem).temperature).toBe(125)
+  })
+
+  it('ends a reset of the magnetic sensor and keeps RAW', () => {
+    const mem = buildResetImage(mag)
+    settle(mem)
+    mem[MAG3110_REG.CTRL_REG2] = 0x30
+    expect(mag3110Behaviour(field, mem)).toEqual([{ offset: 0x11, bytes: [0x20] }])
+    settle(mem)
+    expect(mem[MAG3110_REG.CTRL_REG2]).toBe(0x20)
+    expect(next(mem)).toEqual(be16([150, -300, 450]))
+  })
+
+  it('says in words what the registers hold', () => {
+    const mem = buildResetImage(mag)
+    settle(mem)
+    expect(Object.fromEntries(describeMag3110(mem))).toMatchObject({ Mode: 'standby', 'A result every': 'only when a measurement is triggered', Output: 'user offset subtracted: 0, 0, 0', 'Die temperature': '31 °C' })
+    mem[MAG3110_REG.CTRL_REG1] = 0x1a
+    expect(Object.fromEntries(describeMag3110(mem)).Mode).toBe('triggered measurement in progress (100 ms)')
+    mem[MAG3110_REG.CTRL_REG1] = 0xc9
+    mem[MAG3110_REG.CTRL_REG2] = 0x20
+    mem.set([0xff, ...next(mem)], MAG3110_REG.DR_STATUS)
+    expect(Object.fromEntries(describeMag3110(mem))).toMatchObject({
+      Mode: 'active, 0.63 Hz',
+      'Samples per result': '32',
+      'A result every': '1600 ms',
+      Output: 'raw (no user offset)',
+      'Data ready': 'yes, not read yet',
+      'Data overwritten': 'yes: results were replaced before they were read',
+      X: '150 = 15.0 µT',
+      'The flight controller reads': '56.1 µT in total (0.561 G)'
+    })
+  })
+})
+
 describe('QMC5883L', () => {
   const qmc = deviceType('qmc5883l')!
   const field = { fieldX: 20.1, fieldY: -12, fieldZ: 43.2, temperatureC: 25 }
@@ -1472,6 +1743,38 @@ describe('LM75', () => {
   })
 })
 
+describe('GY-US42', () => {
+  const sonar = deviceType('gy_us42')!
+  const params = { distanceCm: 300, minRangeCm: 20, maxRangeCm: 720 }
+
+  it('has two bytes of memory behind every command byte and nothing the master can write', () => {
+    expect(sonar).toMatchObject({ kind: I2cKind.REGMAP, group: 'rangefinder', memSize: 512, regAddrBytes: 1, registerBytes: 2, addresses: [0x70] })
+    expect(US42_ANSWER).toBe(0xa2)
+    expect(Array.from(encodeRegWidth(0x70, sonar.registerBytes!))).toEqual([0x70, 2])
+    expect(newI2cDevice(sonar, []).address).toBe(0x70)
+    // Nothing was measured yet: every answer is 0, also the one read before the first command.
+    expect(Array.from(buildResetImage(sonar)).every((b) => b === 0)).toBe(true)
+    expect(Array.from(buildWriteMask(sonar)).every((b) => b === 0)).toBe(true)
+  })
+
+  it('reports whole centimetres between the limits of the sensor', () => {
+    expect(us42DistanceRaw(params)).toBe(300)
+    expect([0, 19, 20, 149.4, 149.5, 720, 721, 1000].map((distanceCm) => us42DistanceRaw({ ...params, distanceCm }))).toEqual([20, 20, 20, 149, 150, 720, 720, 720])
+    expect(us42DistanceRaw({ distanceCm: 900, minRangeCm: 20, maxRangeCm: 400 })).toBe(400)
+    expect(us42DistanceRaw({ distanceCm: 5 })).toBe(20)
+  })
+
+  it('keeps the answer to 0x51 at the distance, high byte first, in one piece', () => {
+    const mem = buildResetImage(sonar)
+    expect(us42Behaviour(params, mem)).toEqual([{ offset: 0xa2, bytes: [0x01, 0x2c] }])
+    mem.set([0x01, 0x2c], US42_ANSWER)
+    expect(us42Behaviour(params, mem)).toEqual([])
+    expect(decodeUs42(mem)).toBe(300)
+    expect(describeUs42(mem)).toEqual([['Answer to 0x51', '01 2C'], ['The flight controller reads', '300 cm (3.00 m)']])
+    expect(us42Behaviour({ ...params, distanceCm: 301 }, mem)).toEqual([{ offset: 0xa2, bytes: [0x01, 0x2d] }])
+  })
+})
+
 describe('TeraRanger Evo', () => {
   const evo = deviceType('teraranger_evo')!
 
@@ -1558,7 +1861,7 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
 
   it('answers HELLO', async () => {
     const info = await client.hello(2000)
-    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.17' })
+    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.18' })
     expect(info.kinds).toBeGreaterThan(I2cKind.SH1107)
   })
 
@@ -1868,6 +2171,99 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x0c))
   }, 15000)
 
+  it('simulates an IST8308: the rule for its continuous mode arrives after the mode was written, and the bridge starts measuring', async () => {
+    const ist = deviceType('ist8308')!
+    const info = await client.hello()
+    const params = { fieldX: 15, fieldY: -30, fieldZ: 45 }
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x0c, kind: ist.kind, regAddrBytes: 1, autoIncrement: true, memSize: ist.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(ist), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x0c, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(ist)
+    for (const run of nonDefaultRuns(image, 0x00, info.maxAtomicWrite)) await client.writeMemory(0x0c, run.offset, run.bytes, info.maxAtomicWrite)
+    await client.request(Cmd.DEV_READ_CLEAR, encodeReadClear(0x0c, ist.readClear!))
+    await client.request(Cmd.DEV_WRITE_CLEAR, encodeWriteClear(0x0c, ist.writeClear!))
+    await client.request(Cmd.DEV_MEASURE, encodeMeasure(0x0c, ist.measure!))
+    for (const w of ist8308Behaviour(params, image)) await client.writeMemory(0x0c, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x0c, 1))
+    // The simulated flight controller finds the id 0x08, sets the range, 16 samples and continuous mode at 100 Hz,
+    // then polls the status ten times a second and reads the data when they are new. This side does what the app
+    // does: it keeps the next result ready and, once it has seen the mode, sends the rule for it. The bridge has
+    // only the rule for single measurements until then, so nothing is measured before.
+    const seen = { continuous: false, ruleSent: false, readyWithData: false, skipped: false, clearedByRead: false }
+    let rule = JSON.stringify(ist.measure)
+    const deadline = Date.now() + 10000
+    while (!(seen.readyWithData && seen.skipped && seen.clearedByRead) && Date.now() < deadline) {
+      const mem = (await client.readMemory(0x0c, 0, ist.memSize))!.data
+      const s = decodeIst8308(mem)
+      for (const w of ist8308Behaviour(params, mem)) await client.writeMemory(0x0c, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+      // No result without the rule for the mode: the single measurement rule does not fit a continuous mode.
+      if (!seen.ruleSent) expect([s.x, s.y, s.z, mem[IST8308_REG.STAT]]).toEqual([0, 0, 0, 0])
+      const wanted = ist8308MeasureRule(mem)
+      if (JSON.stringify(wanted) !== rule) {
+        rule = JSON.stringify(wanted)
+        await client.request(Cmd.DEV_MEASURE, encodeMeasure(0x0c, wanted))
+        if (wanted?.repeat) seen.ruleSent = true
+      }
+      if (s.odrHz === null) continue
+      seen.continuous = true
+      expect([mem[IST8308_REG.CNTL2], mem[IST8308_REG.CNTL4], mem[IST8308_REG.OSRCNTL]]).toEqual([0x08, 0x00, 0x24])
+      // A result is there whole or not at all.
+      if (s.x !== 0 || s.y !== 0 || s.z !== 0) expect([s.x, s.y, s.z]).toEqual([99, -198, 297])
+      if (s.dataReady) {
+        expect([s.x, s.y, s.z]).toEqual([99, -198, 297])
+        seen.readyWithData = true
+        // A result every 10 ms, read ten times a second: most are replaced before anybody reads them.
+        if (s.overrun) seen.skipped = true
+      } else if (seen.readyWithData) seen.clearedByRead = true
+    }
+    expect(seen).toEqual({ continuous: true, ruleSent: true, readyWithData: true, skipped: true, clearedByRead: true })
+    expect(JSON.parse(rule)).toMatchObject({ trigger: { register: 0x31, mask: 0x1f, value: 0x08 }, delayUs: 10000, repeat: true, overrunMask: 0x02 })
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x0c))
+  }, 15000)
+
+  it('simulates a MAG3110: active mode starts with the write of the flight controller, a burst read clears the status', async () => {
+    const mag = deviceType('mag3110')!
+    const info = await client.hello()
+    const params = { fieldX: 15, fieldY: -30, fieldZ: 45, temperature: 31 }
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x0e, kind: mag.kind, regAddrBytes: 1, autoIncrement: true, memSize: mag.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(mag), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x0e, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(mag)
+    for (const run of nonDefaultRuns(image, 0x00, info.maxAtomicWrite)) await client.writeMemory(0x0e, run.offset, run.bytes, info.maxAtomicWrite)
+    await client.request(Cmd.DEV_READ_CLEAR, encodeReadClear(0x0e, mag.readClear!))
+    await client.request(Cmd.DEV_MEASURE, encodeMeasure(0x0e, mag.measure!))
+    for (const w of mag3110Behaviour(params, image)) await client.writeMemory(0x0e, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x0e, 1))
+    // The simulated flight controller finds no IST8310 id at 0x00 but 0xC4 at 0x07, writes CTRL_REG1 = 0x01 and
+    // CTRL_REG2 = 0xA0 as ArduPilot does, then reads the status ten times a second and the six data bytes when
+    // ZYXDR is set. The rule of the active mode is in place from the start, so the bridge measures from that write
+    // on; this side only does what the app does besides: SYSMOD, the temperature, the next result.
+    const seen = { active: false, readyWithData: false, overwritten: false, clearedByRead: false, sysmod: false }
+    const deadline = Date.now() + 10000
+    while (!Object.values(seen).every(Boolean) && Date.now() < deadline) {
+      const mem = (await client.readMemory(0x0e, 0, mag.memSize))!.data
+      const s = decodeMag3110(mem)
+      for (const w of mag3110Behaviour(params, mem)) await client.writeMemory(0x0e, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+      expect(mag3110MeasureRule(mem)).toEqual(mag.measure)
+      // A result is there whole or not at all.
+      if (s.x !== 0 || s.y !== 0 || s.z !== 0) expect([s.x, s.y, s.z]).toEqual([150, -300, 450])
+      if (!s.active) continue
+      seen.active = true
+      // AUTO_MRST_EN reads 0, RAW stays.
+      expect([mem[MAG3110_REG.CTRL_REG1], mem[MAG3110_REG.CTRL_REG2], mem[MAG3110_REG.DIE_TEMP]]).toEqual([0x01, 0x20, 31])
+      if (s.sysmod === 1) seen.sysmod = true
+      const status = mem[MAG3110_REG.DR_STATUS]
+      // The bits come and go together: set by a measurement, cleared by a read of all six bytes.
+      expect([0x00, 0x0f, 0xff]).toContain(status)
+      if (s.dataReady) {
+        expect([s.x, s.y, s.z]).toEqual([150, -300, 450])
+        seen.readyWithData = true
+        // A result every 12.5 ms, read ten times a second: most are replaced before anybody reads them.
+        if (s.overwritten) seen.overwritten = true
+      } else if (seen.readyWithData) seen.clearedByRead = true
+    }
+    expect(seen).toEqual({ active: true, readyWithData: true, overwritten: true, clearedByRead: true, sysmod: true })
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x0e))
+  }, 15000)
+
   it('simulates a QMC5883L: the bridge measures on its own in continuous mode and resets on command', async () => {
     const qmc = deviceType('qmc5883l')!
     const info = await client.hello()
@@ -2133,6 +2529,46 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
     expect(reads.at(-1)).toEqual([0x28, 0x00])
     await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x48))
   }, 15000)
+
+  it('simulates a GY-US42: the command 0x51, then two bytes of distance in the next read', async () => {
+    const sonar = deviceType('gy_us42')!
+    const info = await client.hello()
+    await client.request(Cmd.DEV_ADD, encodeDeviceAdd({ address: 0x70, kind: sonar.kind, regAddrBytes: 1, autoIncrement: true, memSize: sonar.memSize, timing: NO_DELAYS }))
+    for (const run of nonDefaultRuns(buildWriteMask(sonar), 0xff, info.maxAtomicWrite)) await client.writeMemory(0x70, run.offset, run.bytes, info.maxAtomicWrite, MemSpace.WRITE_MASK)
+    const image = buildResetImage(sonar)
+    await client.request(Cmd.DEV_REG_WIDTH, encodeRegWidth(0x70, sonar.registerBytes!))
+    const params = { distanceCm: 300, minRangeCm: 20, maxRangeCm: 720 }
+    for (const w of us42Behaviour(params, image)) await client.writeMemory(0x70, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    const decoder = new TraceDecoder(info.ticksPerUs)
+    const log: { read: boolean; bytes: number[] }[] = []
+    client.onEvent = (frame) => {
+      if (frame.cmd === Cmd.EVT_TRACE) for (const r of decoder.feed(frame.payload)) if (r.address === 0x70 && r.acked) log.push({ read: r.read, bytes: r.bytes })
+    }
+    await client.request(Cmd.TRACE, Uint8Array.of(1))
+    await client.request(Cmd.DEV_ONLINE, Uint8Array.of(0x70, 1))
+    // The simulated flight controller does what ArduPilot does ten times a second: it reads two bytes, the reading
+    // before, and writes 0x51 for the next one.
+    const reads = (): number[][] => log.filter((r) => r.read).map((r) => r.bytes)
+    const wait = async (enough: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 8000
+      while (!enough() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    }
+    await wait(() => reads().length >= 4)
+    expect(reads().length).toBeGreaterThanOrEqual(4)
+    // Before the first command nothing was measured; after it every read is the distance.
+    const first = log.findIndex((r) => !r.read)
+    expect(first).toBeGreaterThanOrEqual(0)
+    log.forEach((r, i) => expect(r.bytes).toEqual(!r.read ? [0x51] : i < first ? [0x00, 0x00] : [0x01, 0x2c]))
+    // The target goes out of reach, set the way the app does it: the sensor reports its maximum.
+    const mem = (await client.readMemory(0x70, 0, sonar.memSize))!.data
+    for (const w of us42Behaviour({ ...params, distanceCm: 900 }, mem)) await client.writeMemory(0x70, w.offset, Uint8Array.from(w.bytes), info.maxAtomicWrite)
+    const before = reads().length
+    await wait(() => reads().length >= before + 3)
+    expect(reads().at(-1)).toEqual([0x02, 0xd0])
+    await client.request(Cmd.TRACE, Uint8Array.of(0))
+    client.onEvent = () => undefined
+    await client.request(Cmd.DEV_REMOVE, Uint8Array.of(0x70))
+  }, 20000)
 
   it('simulates a TeraRanger Evo: a command byte, then its answer in the next read', async () => {
     const evo = deviceType('teraranger_evo')!
@@ -2420,7 +2856,7 @@ describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the
     await remote.addDevice({ type: 'ssd1306' })
     expect(device('0x3C')).toMatchObject({ type: 'ssd1306', on_the_bus: false })
     const connected = (await remote.connect({ tcp_port: port })) as Status
-    expect(connected).toMatchObject({ running: true, ready: true, bridge: { firmware: '0.17', hardware: 'PC simulator of the bridge' } })
+    expect(connected).toMatchObject({ running: true, ready: true, bridge: { firmware: '0.18', hardware: 'PC simulator of the bridge' } })
     const added = (await remote.addDevice({ type: 'qmc5883l', params: { fieldX: 30 } })) as { device: Status['devices'][number] }
     expect(added.device).toMatchObject({ address: '0x0D', type: 'qmc5883l', online: true, params: { fieldX: 30, fieldY: 0 } })
     expect(pushed.at(-1)).toHaveLength(2)
@@ -2466,6 +2902,21 @@ describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the
     await remote.setDevice({ device: '0x0D', params: { fieldX: 30 } })
     await until(() => data() === '84 03')
     expect(data()).toBe('84 03')
+
+    // A compass with several continuous modes (IST8308): the simulator sees the mode the flight controller set,
+    // sends the bridge the rule for it, and the bridge starts measuring though the mode was written before
+    // (firmware 0.18). 30 µT at 6.6 LSB/µT is 198.
+    const ist = (await remote.addDevice({ type: 'ist8308', params: { fieldX: 30 } })) as { device: Status['devices'][number] }
+    expect(ist.device).toMatchObject({ address: '0x0C', type: 'ist8308', online: true })
+    // The memory of a new device is there after the simulator's next round.
+    await until(() => simulator.memory().length === status().devices.length)
+    const field = (): string => (remote.readMemory({ device: 'ist8308', offset: 0x11, length: 2 }) as { bytes: string }).bytes
+    await until(() => field() === 'C6 00')
+    expect((remote.readMemory({ device: 'ist8308', offset: 0x31, length: 1 }) as { registers: { name: string; value: string }[] }).registers[0].value).toBe('08')
+    await remote.setDevice({ device: 'ist8308', params: { fieldX: -30 } })
+    await until(() => field() === '3A FF')
+    expect(field()).toBe('3A FF')
+    await remote.removeDevice({ device: 'ist8308' })
   }, 60000)
 
   it('holds a line, shows what the flight controller did about it and has it in the bus log with times', async () => {
@@ -2547,7 +2998,7 @@ describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the
       const all = await names(true)
       expect(all.tools).toHaveLength(12)
       expect((await all.call('i2c_list_device_types')) as { type: string; group: string }[]).toContainEqual(expect.objectContaining({ type: 'qmc5883l', group: 'mag' }))
-      expect(await all.call('i2c_status')).toMatchObject({ ready: true, bridge: { firmware: '0.17' } })
+      expect(await all.call('i2c_status')).toMatchObject({ ready: true, bridge: { firmware: '0.18' } })
       // A change through the server reaches the bridge: the field of the compass, then a short hold of the clock.
       expect(await all.call('i2c_set_device', { device: '0x0D', params: { fieldY: 12.5 }, timing: { busy_after_write_us: 100 } })).toMatchObject({ device: { params: { fieldY: 12.5 }, timing: { busy_after_write_us: 100 } } })
       const holds = status().line_hold.holds_begun

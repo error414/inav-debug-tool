@@ -4,10 +4,10 @@
 //
 // The pretend flight controller looks for an OLED display at 0x3C / 0x3D, initialises it and keeps drawing; like
 // INAV it takes the controller for an SH1106 by the status byte and then writes two columns further right;
-// it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, a BMP085 / BMP180 or a BMP388 at 0x77, an IST8310 at 0x0E, an MS4525DO at 0x28
+// it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, a BMP085 / BMP180 or a BMP388 at 0x77, an IST8310 or a MAG3110 at 0x0E, an MS4525DO at 0x28
 // and a VL53L0X or a VL53L1X at 0x29 when they are there, reads the temperature of an LM75 at 0x48, the distance of a TeraRanger
-// Evo at 0x31, runs a QMC5883L at 0x0D in continuous mode and takes single measurements from an AK8963 (the compass
-// of an MPU-9250) at 0x0C.
+// Evo at 0x31 and of a GY-US42 sonar at 0x70, runs a QMC5883L at 0x0D in continuous mode and takes single measurements from an AK8963 (the compass
+// of an MPU-9250) or runs an IST8308 in continuous mode at 0x0C.
 // One device on the bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from,
 // so that there is something to listen to.
 // When a line of the bus is held low (the line hold of the bridge) it does what INAV does once its starts have been
@@ -162,11 +162,25 @@ static void flightController() {
         }
       }
       // A compass, if there is one: single measurement, wait, read the result when it is ready.
-      if (bus.read(0x0E, {0x00}, 1).ok) {
+      // An IST8310 has its id (0x10) at 0x00; a MAG3110 has its status there, which never reads 0x10, and its id
+      // (0xC4) at 0x07. That one is set up the way ArduPilot does it - active mode at 80 Hz, raw data with automatic
+      // sensor resets - and from then on the status, and the six data bytes when it says there are new ones.
+      if (const sim::Result id = bus.read(0x0E, {0x00}, 1); id.ok && id.data[0] == 0x10) {
         bus.write(0x0E, {0x0A, 0x01});
         std::this_thread::sleep_for(20ms);
         const sim::Result st = bus.read(0x0E, {0x02}, 1);
         if (st.ok && (st.data[0] & 1)) bus.read(0x0E, {0x03}, 6);
+      } else if (id.ok) {
+        const sim::Result who = bus.read(0x0E, {0x07}, 1);
+        if (who.ok && who.data[0] == 0xC4) {
+          const sim::Result ctrl = bus.read(0x0E, {0x10}, 1);
+          if (ctrl.ok && ctrl.data[0] != 0x01) {
+            bus.write(0x0E, {0x10, 0x01});
+            bus.write(0x0E, {0x11, 0xA0});
+          } else if (ctrl.ok && (id.data[0] & 0x08)) {
+            bus.read(0x0E, {0x01}, 6);
+          }
+        }
       }
       // An airspeed sensor, if there is one: pressure and temperature read twice in a row, for the driver to compare.
       {
@@ -237,6 +251,9 @@ static void flightController() {
           bus.read(0x31, {}, 3);
         }
       }
+      // A sonar, if there is one, driven the way ArduPilot drives a GY-US42 (the protocol of the MaxBotix I2CXL):
+      // the two bytes of the reading before, then the command for the next one.
+      if (bus.read(0x70, {}, 2).ok) bus.write(0x70, {0x51});
       // Another compass, if there is one, driven the way INAV drives a QMC5883L: soft reset, then continuous mode
       // at 200 Hz in the 8 G range; from then on the status, and the data when it says they are new.
       {
@@ -269,6 +286,18 @@ static void flightController() {
           } else {
             const sim::Result mode = bus.read(0x0C, {0x0A}, 1);
             if (mode.ok && (mode.data[0] & 0x0F) == 0x00) bus.write(0x0C, {0x0A, 0x11});
+          }
+        } else if (id.ok && id.data[0] == 0x08) {
+          // Not that one: an IST8308, set up the way ArduPilot does it - the +-500 uT range, 16 samples,
+          // continuous mode at 100 Hz - and from then on the status, and the data when it says they are new.
+          const sim::Result mode = bus.read(0x0C, {0x31}, 1);
+          if (mode.ok && mode.data[0] != 0x08) {
+            bus.write(0x0C, {0x34, 0x00});
+            bus.write(0x0C, {0x41, 0x24});
+            bus.write(0x0C, {0x31, 0x08});
+          } else if (mode.ok) {
+            const sim::Result st = bus.read(0x0C, {0x10}, 1);
+            if (st.ok && (st.data[0] & 1)) bus.read(0x0C, {0x11}, 6);
           }
         }
       }

@@ -158,6 +158,8 @@ constexpr uint32_t MAX_REG_WIDTH = 16;
  * A device that is offline goes on measuring (firmware 0.17; before, going offline or online dropped the measurement
  * and left the registers as they were). When a device goes online, a repeating measurement whose trigger value is
  * in the register and that is not running is started.
+ * The same goes for a rule that arrives while its trigger value is in the register already (firmware 0.18), repeating
+ * or not: the measurement starts with the rule. Before, such a rule waited for a write of the master that never came.
  */
 constexpr uint32_t MAX_MEASURE_COPY = 16;
 struct Measure {
