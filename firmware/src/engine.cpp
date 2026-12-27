@@ -326,7 +326,13 @@ ENGINE_FN void Engine::serviceOp() {
     Device* d = op->dev;
     d->online = op->flag;
     d->busy = false;
-    measureDrop(d);  // power cycled
+    // Offline is off the bus, not off the supply: the registers stay and a measurement goes on, its results and
+    // flags are there when the device is back. Up to firmware 0.16 the measurement was dropped here while the
+    // registers went on saying it runs, and only a new write of the trigger register by the master restarted it:
+    // a sensor in a continuous mode stayed silent for a master that does not set it up again.
+    // Back on the bus, registers that say "measuring on its own" mean just that, whoever wrote them (the PC too).
+    const Measure& ms = d->measure;
+    if (op->flag && ms.enabled && ms.repeat && !d->measPending && (d->mem[ms.trigReg] & ms.trigMask) == ms.trigValue) measureStart(d);
     d->onlineAt = time64() + d->timing.powerOn;
   }
   opState_.store(DONE, std::memory_order_release);

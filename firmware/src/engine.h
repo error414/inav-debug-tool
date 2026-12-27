@@ -16,7 +16,7 @@ enum OpType : uint8_t {
   OP_SYNC = 0,     // does nothing; completes when the bus is idle
   OP_INSTALL = 1,  // table[addr] = dev (nullptr removes); the previous device comes back in `dev`
   OP_COPY = 2,     // memcpy(dst, src, len), under the sequence lock of `dev` when it is set
-  OP_ONLINE = 3,   // dev->online = flag, restarts the power-on delay
+  OP_ONLINE = 3,   // dev->online = flag, restarts the power-on delay; registers and a running measurement stay
 };
 
 struct Op {

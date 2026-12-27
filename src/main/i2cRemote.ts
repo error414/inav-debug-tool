@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { BRIDGE_DEFAULT_BAUD, I2C_HOLD_LINES, MAX_DELAY_US, MAX_FAULT_OF, MAX_SDA_DELAY_NS, type BridgeHold, type I2cTiming } from '@shared/i2cBridge'
-import { deviceFaults, deviceType, hexAddress, I2C_DEVICE_TYPES, newI2cDevice, validFaultRate, type I2cDeviceConfig, type I2cDeviceType, type I2cSimSettings } from '@shared/i2cDevices'
+import { deviceFaults, deviceType, deviceTypesByGroup, hexAddress, I2C_DEVICE_TYPES, newI2cDevice, validFaultRate, type I2cDeviceConfig, type I2cDeviceType, type I2cSimSettings } from '@shared/i2cDevices'
 import type { I2cSimulator } from './i2cSim'
 
 /**
@@ -66,8 +66,9 @@ export class I2cRemote {
   constructor(private i2c: I2cSimulator) {}
 
   deviceTypes(): unknown {
-    return I2C_DEVICE_TYPES.map((t) => ({
+    return deviceTypesByGroup().flatMap((g) => g.types).map((t) => ({
       type: t.id,
+      group: t.group,
       name: t.name,
       description: t.description,
       addresses: t.addresses.map(hexAddress),
@@ -294,7 +295,7 @@ const noAnswerSchema = z.object({ count: z.number().int(), of: z.number().int() 
 export function registerI2cReadTools(server: McpServer, remote: I2cRemote, guard: Guard): void {
   server.registerTool(
     'i2c_list_device_types',
-    { title: 'I2C device types', description: 'The kinds of I2C device the simulator can put on the bus, with their addresses, default timing and the parameters (measured conditions) that can be set.', inputSchema: {}, annotations: { readOnlyHint: true } },
+    { title: 'I2C device types', description: 'The kinds of I2C device the simulator can put on the bus, group by group (display, baro, mag, airspeed, rangefinder, temperature, io), with their addresses, default timing and the parameters (measured conditions) that can be set.', inputSchema: {}, annotations: { readOnlyHint: true } },
     guard(() => ok(remote.deviceTypes()))
   )
   server.registerTool(
@@ -383,7 +384,7 @@ export function registerI2cWriteTools(server: McpServer, remote: I2cRemote, guar
     {
       title: 'Change a simulated I2C device',
       description:
-        'Changes a device while it runs: online / offline, timing (clock stretching, busy time), parameters (what it measures) and the rate of the "no answer" fault. Only what is given changes. A timing change waits for the end of the transaction in progress, also one that is being stretched.',
+        'Changes a device while it runs: online / offline, timing (clock stretching, busy time), parameters (what it measures) and the rate of the "no answer" fault. Only what is given changes. Offline is the device unplugged from the bus, not switched off: its address is not acknowledged, its registers stay and a measurement goes on (bridge firmware 0.17; older firmware stops the measurement). A timing change waits for the end of the transaction in progress, also one that is being stretched.',
       inputSchema: { device: deviceRef, online: z.boolean().optional(), timing: timingSchema.optional(), params: paramsSchema.optional(), no_answer: noAnswerSchema.optional() }
     },
     guard(async (args: DeviceArgs & { device: DeviceRef }) => ok(await remote.setDevice(args)))

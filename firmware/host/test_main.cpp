@@ -334,6 +334,20 @@ static void testSensorRules() {
     CHECK(memRead(0x0E, 0x02, 9).data == Bytes({0x00, 6, 6, 6, 6, 6, 6, 0x00, 0x00}));
   }
 
+  // Taken off the bus while it measures (firmware 0.17): offline is unplugged, not switched off. The measurement
+  // ends all the same, the mode is back to idle and the result waits for the master. Up to 0.16 it was dropped
+  // and the mode register went on saying "measuring".
+  CHECK(bus.read(0x0E, {0x03}, 6).ok);
+  CHECK(memWrite(0x0E, 0x100, {5, 5, 5, 5, 5, 5}) == ST_OK);
+  CHECK(bus.write(0x0E, {0x0A, 0x01}).ok);
+  CHECK(request(CMD_DEV_ONLINE, {0x0E, 0}).status == ST_OK);
+  CHECK(!bus.read(0x0E, {0x02}, 1).ok);
+  const uint64_t t3 = bus.ticks();
+  while (us(bus.ticks() - t3) < 2 * DELAY_US) std::this_thread::yield();
+  CHECK(memRead(0x0E, 0x02, 9).data == Bytes({0x01, 5, 5, 5, 5, 5, 5, 0x00, 0x00}));
+  CHECK(request(CMD_DEV_ONLINE, {0x0E, 1}).status == ST_OK);
+  CHECK(bus.read(0x0E, {0x02}, 7).data == Bytes({0x01, 5, 5, 5, 5, 5, 5}));
+
   // Other writes do not start one; a removed device with a measurement running is forgotten.
   CHECK(bus.write(0x0E, {0x0B, 0x0D}).ok);
   CHECK(bus.write(0x0E, {0x0A, 0x01}).ok);
@@ -454,6 +468,46 @@ static void testRepeatingMeasurement() {
   CHECK(bus.write(0x0D, {0x09, 0x1D}).ok);
   wait(2.5);
   CHECK(status() == 0x05);
+
+  // Off the bus and back (firmware 0.17): the device is unplugged, not switched off. Its registers stay and it
+  // goes on measuring; what it measured meanwhile is there when it is back, and the master, which sets nothing up
+  // again, gets a new result every period as before. Up to 0.16 going offline dropped the measurement, the mode
+  // register went on saying "continuous" and data ready never came back (VL53L1X under INAV after an unplug).
+  take();
+  CHECK(request(CMD_DEV_ONLINE, {0x0D, 0}).status == ST_OK);
+  CHECK(!bus.read(0x0D, {0x06}, 1).ok);
+  CHECK(memWrite(0x0D, 0x100, {7, 7, 7, 7, 7, 7, 0x00, 0, 0}) == ST_OK);
+  wait(2.5);
+  CHECK(memRead(0x0D, 0, 7).data == Bytes({7, 7, 7, 7, 7, 7, 0x05}));
+  CHECK(request(CMD_DEV_ONLINE, {0x0D, 1}).status == ST_OK);
+  CHECK(memRead(0x0D, 0x09, 1).data == Bytes({0x1D}));
+  r = take();
+  CHECK(r.ok && Bytes(r.data.begin(), r.data.begin() + 6) == Bytes({7, 7, 7, 7, 7, 7}));
+  CHECK(memWrite(0x0D, 0x100, {8, 8, 8, 8, 8, 8, 0x00, 0, 0}) == ST_OK);
+  wait(1.5);
+  CHECK(status() & 0x01);
+  r = take();
+  CHECK(Bytes(r.data.begin(), r.data.begin() + 6) == Bytes({8, 8, 8, 8, 8, 8}));
+
+  // A continuous mode the PC wrote while the device was offline: nothing starts by that write, the measurement
+  // starts when the device goes online. The registers of a device on the bus never say "measuring" in vain.
+  CHECK(bus.write(0x0D, {0x09, 0x00}).ok);
+  wait(1.5);  // the measurement that was running has come due and found itself called off
+  take();
+  CHECK(request(CMD_DEV_ONLINE, {0x0D, 0}).status == ST_OK);
+  CHECK(memWrite(0x0D, 0x09, {0x01}) == ST_OK);
+  wait(2.5);
+  CHECK(memRead(0x0D, 0x06, 1).data == Bytes({0x00}));
+  const uint64_t on = bus.ticks();
+  CHECK(request(CMD_DEV_ONLINE, {0x0D, 1}).status == ST_OK);
+  for (;;) {
+    const sim::Result s = bus.read(0x0D, {0x06}, 1);
+    if (s.endTick < on + period) CHECK(!(s.data[0] & 1));
+    if ((s.data[0] & 1) || s.startTick > on + 3 * period) {
+      CHECK(s.data[0] & 1);
+      break;
+    }
+  }
   CHECK(request(CMD_DEV_REMOVE, {0x0D}).status == ST_OK);
 }
 

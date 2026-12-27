@@ -1,9 +1,13 @@
 import { I2cKind, MAX_FAULT_OF, NO_DELAYS, type MeasureRule, type ReadClearRule, type WriteClearRule, type BridgeDeviceStats, type BridgeHold, type BridgeInfo, type BridgeStats, type I2cTiming, type I2cTraceRecord } from './i2cBridge'
 import { BMP280_MEM_SIZE, BMP280_REGISTERS, bmp280Behaviour, describeBmp280, BMP280_MEASURE, bmp280MeasureUs } from './bmp280'
+import { BMP388_MEASURE, BMP388_MEM_SIZE, BMP388_READ_CLEAR, BMP388_REGISTERS, BMP388_WRITE_CLEAR, bmp388Behaviour, bmp388MeasureUs, describeBmp388 } from './bmp388'
+import { BMP085_MEASURE, BMP085_MEM_SIZE, BMP085_PAGE_REGISTER, bmp085Behaviour, bmp085Registers, describeBmp085 } from './bmp085'
 import { describeIst8310, IST8310_MEASURE, IST8310_MEM_SIZE, IST8310_READ_CLEAR, IST8310_REGISTERS, ist8310Behaviour } from './ist8310'
 import { describeQmc5883l, QMC5883L_MEASURE, QMC5883L_MEM_SIZE, QMC5883L_READ_CLEAR, QMC5883L_REGISTERS, QMC5883L_WRITE_CLEAR, qmc5883lBehaviour, qmc5883lPeriodUs } from './qmc5883l'
+import { AK8963_MEASURE, AK8963_MEM_SIZE, AK8963_RANGE_UT, AK8963_READ_CLEAR, AK8963_REGISTERS, AK8963_WRITE_CLEAR, ak8963Behaviour, describeAk8963 } from './ak8963'
 import { describeMs4525, MS4525_MEM_SIZE, ms4525Behaviour } from './ms4525'
 import { describeVl53l0x, VL53L0X_MAX_RANGE_MM, VL53L0X_MEASURE, VL53L0X_MEM_SIZE, VL53L0X_PAGE_REGISTER, VL53L0X_REGISTERS, VL53L0X_WRITE_CLEAR, vl53l0xBehaviour, vl53l0xBudgetUs } from './vl53l0x'
+import { describeVl53l1x, VL53L1X_MAX_RANGE_MM, VL53L1X_MEASURE, VL53L1X_MEM_SIZE, VL53L1X_REGISTERS, VL53L1X_WRITE_CLEAR, vl53l1xBehaviour, vl53l1xPeriodUs } from './vl53l1x'
 import { describeLm75, LM75_MEM_SIZE, LM75_REGISTER_BYTES, LM75_REGISTERS, lm75Behaviour } from './lm75'
 import { describeEvo, EVO_ADDRESS, EVO_MAX_RANGE_MM, EVO_MEM_SIZE, EVO_REGISTER_BYTES, EVO_REGISTERS, evoBehaviour } from './terarangerEvo'
 import type { FcLinkConfig } from './types'
@@ -43,8 +47,23 @@ export interface I2cParamDef {
  * A kind of I2C device the bridge can pretend to be. A register-map device is described completely by this
  * definition (memory size, registers, timing); other kinds have their behaviour built into the bridge firmware.
  */
+/** What a device is for; the lists of device types are divided by it. */
+export type I2cDeviceGroup = 'display' | 'baro' | 'mag' | 'airspeed' | 'rangefinder' | 'temperature' | 'io'
+
+/** The groups in the order they are listed in. */
+export const I2C_DEVICE_GROUPS: { id: I2cDeviceGroup; label: string }[] = [
+  { id: 'display', label: 'Displays' },
+  { id: 'baro', label: 'Barometers' },
+  { id: 'mag', label: 'Magnetometers' },
+  { id: 'airspeed', label: 'Airspeed sensors' },
+  { id: 'rangefinder', label: 'Rangefinders' },
+  { id: 'temperature', label: 'Temperature sensors' },
+  { id: 'io', label: 'I/O expanders' }
+]
+
 export interface I2cDeviceType {
   id: string
+  group: I2cDeviceGroup
   name: string
   description: string
   icon: string
@@ -211,9 +230,40 @@ export function decodePcf8574(mem: Uint8Array): Pcf8574State {
   return { latch: mem[PCF8574_LATCH], inputs: mem[PCF8574_INPUTS], pins: mem[PCF8574_LATCH] & mem[PCF8574_INPUTS] }
 }
 
+/**
+ * BMP085 and BMP180: one part for the I2C master (see bmp085.ts), apart from the soft reset register of the BMP180.
+ * Bridge firmware 0.7 for the register pages that tell a temperature command from a pressure command.
+ */
+const bmp085Type = (id: string, name: string, softReset: boolean, description: string): I2cDeviceType => ({
+  id,
+  group: 'baro',
+  name,
+  description,
+  icon: 'speed',
+  kind: I2cKind.REGMAP,
+  // No address pin.
+  addresses: [0x77],
+  memSize: BMP085_MEM_SIZE,
+  regAddrBytes: 1,
+  autoIncrement: true,
+  defaultAccess: 'ro',
+  registers: bmp085Registers(softReset),
+  // No clock stretching and no busy time; the datasheets ask for 10 ms after power-on before the first communication.
+  timing: { ...NO_DELAYS, powerOnUs: 10000 },
+  pageRegister: BMP085_PAGE_REGISTER,
+  measure: BMP085_MEASURE,
+  params: [
+    { key: 'temperatureC', label: 'Temperature', unit: '°C', min: -40, max: 85, step: 0.1, initial: 25 },
+    { key: 'pressureHpa', label: 'Pressure', unit: 'hPa', min: 300, max: 1100, step: 0.1, initial: 1013.25 }
+  ],
+  behaviour: bmp085Behaviour,
+  describe: describeBmp085
+})
+
 export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
   {
     id: 'ssd1306',
+    group: 'display',
     name: 'SSD1306 OLED 128×64',
     description: 'Monochrome OLED display controller. The bridge interprets its commands and keeps the display RAM; the app shows the picture.',
     icon: 'tv_displays',
@@ -231,6 +281,7 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
   },
   {
     id: 'sh1106',
+    group: 'display',
     name: 'SH1106 OLED 128×64',
     description:
       'Monochrome OLED display controller of the common 1.3" modules. Its display RAM is 132 columns wide and the panel shows columns 2 to 129, so a driver has to write two columns further right than on an SSD1306; INAV does so when the low nibble of the status byte is 8, which this device returns. Page addressing only: no addressing modes, windows or charge pump command of the SSD1306. Bridge firmware 0.11.',
@@ -247,6 +298,7 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
   },
   {
     id: 'sh1107',
+    group: 'display',
     name: 'SH1107 OLED 128×128',
     description:
       'Monochrome OLED display controller for 128×128 panels. INAV recognises it by the status byte (low nibble 7) but drives it like a 128×64 display: it sets a multiplex ratio of 64 and writes pages 0 to 7 only, so half of the panel stays dark. Where that half sits on a real module depends on how its panel is wired. Bridge firmware 0.11.',
@@ -263,6 +315,7 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
   },
   {
     id: 'pcf8574',
+    group: 'io',
     name: 'PCF8574 I/O expander',
     description:
       '8-bit quasi-bidirectional port (PCF8574, PCF8574T; A2-A0 select the address). A write sets the port, a read returns the pin levels. A pin written 1 is only weakly pulled up, so it can be pulled low from outside: that is how it works as an input. Standard-mode part: 100 kHz. The INT output is not simulated.',
@@ -279,6 +332,7 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
   },
   {
     id: 'bmp280',
+    group: 'baro',
     name: 'BMP280 barometer',
     description:
       'Bosch pressure and temperature sensor. Set the temperature and pressure here; the flight controller reads the matching raw values and compensates them with the calibration data of the datasheet example. SDO selects the address.',
@@ -302,8 +356,49 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     behaviour: bmp280Behaviour,
     describe: describeBmp280
   },
+  bmp085Type(
+    'bmp085',
+    'BMP085 barometer',
+    false,
+    'Bosch pressure and temperature sensor, the predecessor of the BMP180 with the same registers, chip id (0x55) and commands. Set the temperature and pressure here; the flight controller asks for one of them at a time (0x2E or 0x34 written to 0xF4), reads the matching raw value from 0xF6 and compensates it with the calibration data of the datasheet example. One address only. The EOC and XCLR pins are not simulated. Bridge firmware 0.7.'
+  ),
+  bmp085Type(
+    'bmp180',
+    'BMP180 barometer',
+    true,
+    'Bosch pressure and temperature sensor; for the flight controller a BMP085 (same registers, chip id 0x55 and commands, in INAV baro_hardware = BMP085) with a soft reset register on top. Set the temperature and pressure here; the flight controller asks for one of them at a time (0x2E or 0x34 written to 0xF4), reads the matching raw value from 0xF6 and compensates it with the calibration data of the datasheet example. One address only. Bridge firmware 0.7.'
+  ),
+  {
+    id: 'bmp388',
+    group: 'baro',
+    name: 'BMP388 barometer',
+    description:
+      'Bosch pressure and temperature sensor with 24-bit results. Set the temperature and pressure here; the flight controller reads the matching raw values and compensates them with the trimming coefficients in 0x31-0x45 (example values, the datasheet gives none) and the formulas of the datasheet appendix. A forced measurement (mode 01 in PWR_CTRL) takes the time the datasheet gives for the oversampling, then the result and the data-ready bits appear and the mode is sleep again; reading the data clears the data-ready bits, 0xB6 in CMD is a soft reset. In normal mode the data follow the conditions about 20 times a second, not at the output data rate. SDO selects the address. The FIFO, the sensor time, the INT pin and the IIR filter are not simulated. Bridge firmware 0.7.',
+    icon: 'speed',
+    kind: I2cKind.REGMAP,
+    addresses: [0x76, 0x77],
+    memSize: BMP388_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    writePairs: true,
+    defaultAccess: 'ro',
+    registers: BMP388_REGISTERS,
+    // No clock stretching and no busy time; datasheet: first communication 2 ms after power-on.
+    timing: { ...NO_DELAYS, powerOnUs: 2000 },
+    readClear: BMP388_READ_CLEAR,
+    writeClear: BMP388_WRITE_CLEAR,
+    measure: BMP388_MEASURE,
+    measureDelayUs: bmp388MeasureUs,
+    params: [
+      { key: 'temperatureC', label: 'Temperature', unit: '°C', min: -40, max: 85, step: 0.1, initial: 25 },
+      { key: 'pressureHpa', label: 'Pressure', unit: 'hPa', min: 300, max: 1250, step: 0.1, initial: 1013.25 }
+    ],
+    behaviour: bmp388Behaviour,
+    describe: describeBmp388
+  },
   {
     id: 'ist8310',
+    group: 'mag',
     name: 'IST8310 magnetometer',
     description:
       'iSentek 3-axis compass. Set the magnetic field along the three axes of the sensor; every single measurement the flight controller starts returns it after 5 ms, 0.3 µT per LSB; reading the data clears the data-ready bit. CAD0 / CAD1 select the address (0x0E when left floating).',
@@ -329,6 +424,7 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
   },
   {
     id: 'qmc5883l',
+    group: 'mag',
     name: 'QMC5883L magnetometer',
     description:
       'QST 3-axis compass of the common GY-271 modules. Set the magnetic field along the three axes of the sensor. In continuous mode it measures on its own, 10 to 200 times a second as the flight controller has set it, 3000 LSB per gauss in the ±8 G range and 12000 in the ±2 G range; reading the data clears the data-ready bit, a result nobody read sets the data-skipped bit. One address only. Bridge firmware 0.13.',
@@ -357,7 +453,37 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     describe: describeQmc5883l
   },
   {
+    id: 'ak8963',
+    group: 'mag',
+    name: 'MPU-9250 magnetometer (AK8963)',
+    description:
+      'The 3-axis compass inside an InvenSense MPU-9250, an AKM AK8963, as the flight controller finds it on the I2C bus: a device of its own at 0x0C. The gyro and accelerometer of the MPU-9250 (0x68) are not simulated, and no bypass has to be switched on for the compass to show. Set the magnetic field along the three axes of the AK8963; every single measurement the flight controller starts returns it after 7.2 ms, 0.15 µT per LSB with 16 bits and 0.6 with 14, to be corrected with the sensitivity adjustment values of the fuse ROM; reading the data clears the data-ready bit, a field of 4912 µT in total sets the overflow bit. In INAV mag_hardware = AK8963; its MPU9250 compass driver needs the MPU-9250 on SPI. The continuous modes and the self test are not simulated. Bridge firmware 0.7.',
+    icon: 'explore',
+    kind: I2cKind.REGMAP,
+    // Fixed inside the MPU-9250; CAD0 / CAD1 of an AK8963C on its own select the others.
+    addresses: [0x0c, 0x0d, 0x0e, 0x0f],
+    memSize: AK8963_MEM_SIZE,
+    regAddrBytes: 1,
+    autoIncrement: true,
+    defaultAccess: 'ro',
+    registers: AK8963_REGISTERS,
+    // No clock stretching. The datasheet asks for 100 us before a mode is set.
+    timing: { ...NO_DELAYS, powerOnUs: 100 },
+    readClear: AK8963_READ_CLEAR,
+    writeClear: AK8963_WRITE_CLEAR,
+    measure: AK8963_MEASURE,
+    params: [
+      // Up to the range on every axis, so that the overflow flag can be seen.
+      { key: 'fieldX', label: 'Field X', unit: 'µT', min: -AK8963_RANGE_UT, max: AK8963_RANGE_UT, step: 0.15, initial: 20 },
+      { key: 'fieldY', label: 'Field Y', unit: 'µT', min: -AK8963_RANGE_UT, max: AK8963_RANGE_UT, step: 0.15, initial: 0 },
+      { key: 'fieldZ', label: 'Field Z', unit: 'µT', min: -AK8963_RANGE_UT, max: AK8963_RANGE_UT, step: 0.15, initial: 43 }
+    ],
+    behaviour: ak8963Behaviour,
+    describe: describeAk8963
+  },
+  {
     id: 'ms4525',
+    group: 'airspeed',
     name: 'MS4525DO airspeed sensor',
     description:
       'TE differential pressure sensor for pitot tubes (MS4525DO-DS5AI001DP, ±1 psi). No registers: every read returns pressure and temperature. Set the pressure of the airflow; the flight controller turns it into airspeed. A sample read twice within 0.5 ms comes back marked stale, like from the real part.',
@@ -381,6 +507,7 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
   },
   {
     id: 'vl53l0x',
+    group: 'rangefinder',
     name: 'VL53L0X laser rangefinder',
     description:
       'ST time-of-flight ranging sensor. Set the distance of the target; every single ranging the flight controller starts returns it in millimetres after the timing budget it has configured (about 33 ms). With nothing in sight the real part reports about 8190 mm. The register pages (0xFF), the start bit, the interrupt status and its clear command are handled by the bridge (firmware 0.8). Continuous ranging is not simulated.',
@@ -405,7 +532,33 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     describe: describeVl53l0x
   },
   {
+    id: 'vl53l1x',
+    group: 'rangefinder',
+    name: 'VL53L1X laser rangefinder',
+    description:
+      'ST time-of-flight ranging sensor for up to 4 m, with 16-bit register addresses. Set the distance of the target; once the flight controller has started ranging (0x40 in register 0x87) a result in millimetres is ready every inter-measurement period it has configured, and its interrupt clear command takes the ready bit back. The ranging on a timer, the ready bit and its clear command are handled by the bridge (firmware 0.13). Single ranging and the active-low interrupt polarity are not simulated.',
+    icon: 'straighten',
+    kind: I2cKind.REGMAP,
+    // The address can be changed over I2C (register 0x01) on the real part; the simulated one stays where it is put.
+    addresses: [0x29],
+    memSize: VL53L1X_MEM_SIZE,
+    regAddrBytes: 2,
+    autoIncrement: true,
+    // ST documents next to nothing of the register map: whatever a driver writes is kept and read back.
+    defaultAccess: 'rw',
+    registers: VL53L1X_REGISTERS,
+    // Datasheet: boot time 1.2 ms maximum. No clock stretching.
+    timing: { ...NO_DELAYS, powerOnUs: 1200 },
+    writeClear: VL53L1X_WRITE_CLEAR,
+    measure: VL53L1X_MEASURE,
+    measureDelayUs: vl53l1xPeriodUs,
+    params: [{ key: 'distanceMm', label: 'Distance', unit: 'mm', min: 0, max: VL53L1X_MAX_RANGE_MM, step: 1, initial: 1000 }],
+    behaviour: vl53l1xBehaviour,
+    describe: describeVl53l1x
+  },
+  {
     id: 'lm75',
+    group: 'temperature',
     name: 'LM75 temperature sensor',
     description:
       'Digital temperature sensor with 0.5 °C resolution (LM75, LM75A and compatibles). Set the temperature; the flight controller reads it from the two-byte temperature register. Configuration, TOS and THYST are kept and read back; in shutdown the temperature stays at the last conversion. A2-A0 select the address. The OS output is not simulated. Bridge firmware 0.9.',
@@ -425,6 +578,7 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
   },
   {
     id: 'teraranger_evo',
+    group: 'rangefinder',
     name: 'TeraRanger Evo rangefinder',
     description:
       'Terabee single point time-of-flight distance sensor (Evo 60m, 40m, 15m, 3m) on its I2C / UART backboard. The flight controller writes a command and reads the answer: 0x00 for the latest distance in millimetres with a CRC8, 0x01 for the identification 0xA1. Set the distance of the target and the limits of the version; closer than the minimum reads 0x0000, further than the maximum 0xFFFF, and a sensor that cannot measure 0x0001. A new address sent with 0xA2 is shown but not taken over. Bridge firmware 0.9.',
@@ -451,6 +605,10 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     describe: describeEvo
   }
 ]
+
+/** The device types group by group, in the order of I2C_DEVICE_GROUPS; a group nobody is in is left out. */
+export const deviceTypesByGroup = (): { id: I2cDeviceGroup; label: string; types: I2cDeviceType[] }[] =>
+  I2C_DEVICE_GROUPS.map((g) => ({ ...g, types: I2C_DEVICE_TYPES.filter((t) => t.group === g.id) })).filter((g) => g.types.length > 0)
 
 export const deviceType = (id: string): I2cDeviceType | undefined => I2C_DEVICE_TYPES.find((t) => t.id === id)
 

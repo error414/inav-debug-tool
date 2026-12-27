@@ -28,6 +28,14 @@ const LISTEN_NEEDS_FIRMWARE = (firmware: string): string => `Listening without a
 
 const HOLD_NEEDS_FIRMWARE = (firmware: string): string => `Holding a bus line needs bridge firmware 0.14 or newer (this one is ${firmware}). Flash the firmware from the firmware folder.`
 
+/**
+ * Up to firmware 0.16 the bridge dropped the measurement of a device that went offline or online and kept its
+ * registers: a sensor in a continuous mode never measured again unless the master set it up again.
+ */
+const OFFLINE_KEEPS_MEASURING = 17
+const OFFLINE_STOPPED_MEASURING = (name: string, firmware: string): string =>
+  `${name} is back on the bus, but bridge firmware before 0.17 (this one is ${firmware}) stopped its measurement when it went offline: a continuous measurement stays stopped until the flight controller starts it again. Flash the firmware from the firmware folder.`
+
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 
 /** A serial port belongs to one program at a time; the system only says "access denied". */
@@ -407,6 +415,7 @@ export class I2cSimulator {
       this.applied.delete(id)
       this.lastSeq.delete(old.address)
     }
+    let stopped: string | null = null
     for (const d of wanted) {
       const old = this.applied.get(d.id)
       if (!old) {
@@ -414,12 +423,19 @@ export class I2cSimulator {
       } else {
         if (JSON.stringify(old.timing) !== JSON.stringify(d.timing)) await this.betweenTransactions(client, Cmd.DEV_SET_TIMING, encodeSetTiming(d.address, d.timing))
         if (JSON.stringify(deviceFaults(old)) !== JSON.stringify(deviceFaults(d))) await this.sendFaults(client, d)
-        if (old.online !== d.online) await this.betweenTransactions(client, Cmd.DEV_ONLINE, Uint8Array.of(d.address, d.online ? 1 : 0))
+        if (old.online !== d.online) {
+          // Offline is off the bus, not off the supply: the bridge keeps the registers and goes on measuring.
+          await this.betweenTransactions(client, Cmd.DEV_ONLINE, Uint8Array.of(d.address, d.online ? 1 : 0))
+          const type = deviceType(d.type)
+          if (d.online && type?.measure && this.bridge && this.bridge.firmwareMinor < OFFLINE_KEEPS_MEASURING) stopped = OFFLINE_STOPPED_MEASURING(type.name, this.bridge.firmware)
+        }
         // New conditions: look at the device memory again, its behaviour may have something to do.
         if (JSON.stringify([old.params, old.generators]) !== JSON.stringify([d.params, d.generators])) this.lastSeq.delete(d.address)
       }
       this.applied.set(d.id, structuredClone(d))
     }
+    // The device is back on the bus as asked; what an old bridge did to it meanwhile is for the user to know.
+    if (stopped) throw new Error(stopped)
   }
 
   private async sendFaults(client: BridgeClient, d: I2cDeviceConfig): Promise<void> {

@@ -7,7 +7,7 @@ A desktop toolbox for debugging INAV. On startup you pick a mode:
 - **Debug log** – a standalone view of the firmware log (`MSP_DEBUGMSG`) with a single connection to the flight controller,
   an equivalent of `dbg-tool`.
 - **Device simulator** – simulates a peripheral connected to the flight controller: an **ADS-B receiver** on a UART,
-  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280 barometer, an IST8310 or QMC5883L compass, an MS4525DO airspeed sensor, a VL53L0X laser rangefinder, an LM75 temperature sensor, a TeraRanger Evo rangefinder) through an ESP32 bridge.
+  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280, BMP388, BMP085 or BMP180 barometer, an IST8310, QMC5883L or AK8963 (the one inside an MPU-9250) compass, an MS4525DO airspeed sensor, a VL53L0X or VL53L1X laser rangefinder, an LM75 temperature sensor, a TeraRanger Evo rangefinder) through an ESP32 bridge.
 
 ```
 INAV Configurator  ──TCP/UDP──►  MSP pass-through  ──COM port──►  Flight controller
@@ -72,13 +72,27 @@ devices to be, mirrors their memory and can change it at any time.
 
 1. Flash the bridge: `cd firmware && pio run -e esp32dev -t upload`.
 2. Pick the serial port of the ESP32 (921600 Bd unless changed in `firmware/platformio.ini`).
-3. **Add** a device, choose its address and, if needed, its timing: clock stretching, busy time after a write,
+3. **Add** a device (the list is divided into displays, barometers, magnetometers, airspeed sensors, rangefinders,
+   temperature sensors and I/O expanders), choose its address and, if needed, its timing: clock stretching, busy time after a write,
    power-on delay, SDA output delay. The defaults follow the datasheet of the part. Under **Faults** a device can be
    made to stay silent at random when addressed, a given number of times out of a given number (bridge firmware 0.5).
 4. **Start**. The device appears on the bus; its switch unplugs it without removing it. Edits take effect immediately.
 
 Reads and writes are atomic in both directions: a memory write from the app is applied between two bus transactions,
 and the app always receives the device memory as it was between two transactions, never half of an update.
+
+**Offline** (the switch of a device, `i2c_set_device` with `online: false`) is a device unplugged from the bus, not
+one without power: nobody acknowledges its address, and everything else stays. Its registers keep what the flight
+controller wrote, the app can still read and write its memory, and a measurement goes on: one that was running ends
+and leaves its result and its data-ready flag, a sensor in a continuous mode (QMC5883L, VL53L1X ranging on a timer)
+keeps measuring and shows a data overrun where the part has such a flag. Back **online** the device answers again
+after its power-on delay, in the state its registers describe – a flight controller that does not set a sensor up
+again after an I2C error (INAV with a VL53L1X) gets results as before. This needs bridge firmware 0.17: up to 0.16
+the bridge dropped the measurement when a device went offline and left the registers saying it runs, so a sensor in
+a continuous mode never had a new result again (a VL53L1X: bit 0 of 0x31 stayed 0 with 0x40 still in 0x87), and a
+single measurement in progress never ended. With older firmware the app says so when such a device comes back.
+There is no "power cycle" (registers back to their power-on values, measurement stopped); removing the device and
+adding it again does that.
 
 Use bridge firmware 0.16 or newer for a display together with sensors that measure on their own (BMP280, QMC5883L,
 IST8310, VL53L0X) at 400 kHz: up to 0.15 the bridge now and then read the address of a display write one bit late
@@ -126,6 +140,39 @@ measurement on, a channel skipped in forced mode holds a value for a moment befo
 10 (the second code for it) is measured by the app. Measurement noise, the `measuring` status bit and the smoothing of
 the IIR filter are not simulated.
 
+**BMP085 / BMP180** (address 0x77): for the flight controller the two are one part – the same chip id (0x55),
+calibration registers, commands and formulas, in INAV `baro_hardware = BMP085` for both. The BMP180 only adds a soft
+reset register (0xB6 written to 0xE0), which the simulated BMP085 does not have. Set the temperature and pressure; the
+flight controller asks for one of them at a time by writing a command to `ctrl_meas` (0xF4: 0x2E temperature, 0x34
+pressure with the oversampling in bits 7-6) and reads the raw value from 0xF6, which it compensates with the
+calibration data of the datasheet example. Both values come from the same registers, so the bridge uses its register
+pages (firmware 0.7) to return the one that was asked for: the register table shows the temperature as page 2. The
+results follow the conditions all the time, there is no need to wait for a conversion; the start bit (bit 5) clears
+4.5 ms after the command, whatever the oversampling. The pressure always has the full 19 bits. The EOC and XCLR pins of
+the BMP085 and measurement noise are not simulated.
+
+**BMP388** (addresses 0x76 / 0x77): set the temperature and pressure (300 to 1250 hPa); the flight controller reads
+the matching 24-bit raw values from 0x04-0x09 and compensates them with the trimming coefficients in 0x31-0x45 and
+the floating point formulas of the datasheet appendix. A forced measurement (mode 01 in `PWR_CTRL`, 0x1B) takes the
+time the datasheet gives for the oversampling in `OSR` and the channels that are enabled – 234 µs, plus 392 µs and
+2 ms per sample for the pressure, plus 313 µs and 2 ms per sample for the temperature, e.g. 18.9 ms at ×8 / ×1; then
+the result appears in one piece with the data-ready bits of `STATUS`, the mode is sleep again and, while `drdy_en` is
+set in `INT_CTRL`, the data-ready bit of `INT_STATUS` is set. Reading the data registers of a channel clears its
+data-ready bit, reading `INT_STATUS` or `EVENT` (`por_detected`) clears them. 0xB6 in `CMD` (0x7E) is a soft reset
+that takes the part to sleep with the write itself. All of that is timed and done by the bridge (firmware 0.7); the
+app keeps the next result ready, tells the bridge the measurement time, finishes the soft reset and does forced mode
+10 and normal mode itself – in normal mode the data follow the conditions whenever the app looks, about 20 times a
+second, not at the output data rate in `ODR`. The resolution follows the oversampling, 16 bits at ×1 up to 21 bits at
+×32, and is the full 24 bits with the IIR filter on. A channel that is not enabled reads 0x800000. The app follows
+the flight controller with a delay of about 50 ms: a forced measurement that enables its channels with the write that
+starts it is prepared with both channels and a channel that was not enabled is set back right after it, a new
+oversampling counts from the first measurement after that delay, and `CMD` reads the command for that long.
+Everything is from the datasheet (BST-BMP388-DS001-07, revision 1.7) and from no driver, except the trimming
+coefficients: the datasheet gives no example, so they are values of our own choosing that put the raw values in the
+middle of the 24 bits. Where the datasheet contradicts itself the description wins over the table (`STATUS` reads
+0x10 after power-on: `cmd_rdy`). Not simulated: the FIFO (its registers are kept, `FIFO_LENGTH` stays 0), the sensor
+time, the INT pin, the IIR filter itself, `ERR_REG`, the output data rate of normal mode and measurement noise.
+
 **IST8310** (addresses 0x0C-0x0F, 0x0E by default): set the magnetic field along the three sensor axes in µT. A
 single measurement the flight controller starts (`CNTL1 = 1`) takes 5 ms; then the field appears in the data registers
 at 0.3 µT/LSB, DRDY is set (when DREN allows it) and the sensor is back in stand-by. Reading a data register or STAT2
@@ -152,6 +199,32 @@ and for every sample the status first and the six data bytes when DRDY is set. E
 0x0C are taken as 0, and the temperature output, whose offset the datasheet calls uncalibrated, is 100 LSB/°C from
 0 °C. Pointer roll-over, the DRDY pin, the over-sampling ratio and noise are not simulated.
 
+**MPU-9250 magnetometer (AK8963)** (address 0x0C): only the compass of the MPU-9250, an AKM AK8963, the way the flight
+controller finds it on the I2C bus – a device of its own at 0x0C. The gyro and accelerometer (0x68) are not simulated;
+on the real part the compass shows on the bus only while 0x68 has the bypass switched on (`BYPASS_EN` in
+`INT_PIN_CFG`), here it is simply there. Set the magnetic field along the three axes of the AK8963 in µT (in the
+MPU-9250 they are not the axes of the gyro: X and Y are swapped and Z points the other way). The part starts in
+power-down; a single measurement the flight controller starts (`MODE = 1` in `CNTL1`) takes 7.2 ms, then the result is
+in the data registers in one piece with the `ST2` that belongs to it, DRDY is set and the mode is power-down again.
+The scale follows the BIT bit of `CNTL1`: 0.15 µT/LSB with 16 bits (±32760), 0.6 µT/LSB with 14 bits (±8190), and
+BITM in `ST2` says which it is. The driver corrects every axis with the sensitivity adjustment values of the fuse ROM
+(`ASAX` / `ASAY` / `ASAZ`); the simulated sensor has example values of the order real parts have (176, 177, 165) and
+gives raw values that end up at the field that was set, so a driver that leaves the adjustment out reads 13-16 % too
+little. Reading a data register or `ST2` clears DRDY; a field of 4912 µT and more over the three axes sets HOFL (the
+result is not valid; INAV drops it). A soft reset (`SRST` in `CNTL2`) takes the part to power-down with the write
+itself. All of that is timed and done by the bridge (firmware 0.7); the app keeps the next result ready and finishes
+the reset. The app follows the flight controller with a delay of about 50 ms: a measurement started sooner than that
+after BIT was changed – INAV's first one, which sets 16 bits and starts in the same write – ends in the scale of
+before, and the app then puts that result into the data registers in the scale that was asked for. INAV drives the
+part with `mag_hardware = AK8963`: device id 0x48, the fuse ROM, then for every sample `ST1`, the six data bytes with
+`ST2` when DRDY is set, and `CNTL1 = 0x11` for the next one. Its other driver, `mag_hardware = MPU9250`, reaches the
+compass through the I2C master of an MPU-9250 on SPI and cannot be served by an I2C bridge. The registers, scales,
+range and times are written from memory of the AK8963 datasheet and of the open-source drivers, not checked against
+the document; the fuse ROM registers read the same in every mode, which the datasheet does not promise. Not
+simulated: the continuous modes (8 Hz, 100 Hz) and the external trigger mode – nothing is measured in them –, the
+self test, DOR, the data lock between reading the data and `ST2`, the wrap of the register pointer, `I2CDIS`, the DRDY
+pin and noise.
+
 **MS4525DO** (addresses 0x28 / 0x36 / 0x46): the usual I2C airspeed sensor (±1 psi, output type A). It has no
 registers: every read returns the latest sample, two bytes of status and 14-bit pressure, then two bytes with the
 11-bit temperature. Set the differential pressure in Pa (positive = airflow, the way flight controller drivers count
@@ -174,6 +247,21 @@ It documents no other register, so the rest follows the INAV driver (a port of t
 API); values the drivers only read – stop variable, reference SPAD info and map, the result bytes next to the range –
 are examples. Continuous ranging, soft reset, changing the I2C address and GPIO1 are not simulated, and a reference
 calibration is just a ranging.
+
+**VL53L1X** (address 0x29): set the distance of the target in millimetres, up to the 4 m of the part. Its registers
+have 16-bit addresses. Once the flight controller has started ranging (0x40 in `SYSTEM__MODE_START`, 0x87) a result
+is ready every inter-measurement period – the app works it out from the register at 0x6C and the oscillator
+calibration value the driver scaled it with, and takes the timing budget where that is longer: the distance appears
+in 0x96 / 0x97 and bit 0 of `GPIO__TIO_HV_STATUS` (0x31) is set; writing 0x01 to `SYSTEM__INTERRUPT_CLEAR` (0x86)
+takes it back, 0x00 in 0x87 stops the ranging. All of that is done by the bridge (firmware 0.13); the app keeps the
+next result ready and tells the bridge the period, about 50 ms behind the flight controller. INAV drives the part with
+`rangefinder_hardware = VL53L1X`, reports whole centimetres, takes 300 cm and more as out of range and does not look
+at the range status. The address, bus speed, boot time and the three identification registers are from the datasheet
+(DS12385); the rest follows ST's Ultra Lite Driver as INAV has it, and values it only reads – the oscillator
+calibration value, the firmware status, the result bytes next to the distance – are examples. Not simulated: the
+active-low interrupt polarity, the power-on values of the configuration registers (they read 0x00 until the driver
+has written them), single ranging, distance thresholds, the region of interest, calibration, soft reset, changing the
+I2C address and GPIO1.
 
 **LM75** (addresses 0x48-0x4F): set the temperature (-55 to 125 °C in steps of 0.5 °C); the flight controller reads
 it from the two-byte temperature register, 9 bits, MSB first. The configuration, TOS and THYST registers are kept and
@@ -216,12 +304,13 @@ Without hardware: `cd firmware && pio run -e sim`, then `node firmware/host/tcp-
 That runs the same firmware code on the PC with a pretend flight controller drawing on the display.
 
 To add a register-based device (sensor, EEPROM), describe it in `src/shared/i2cDevices.ts`: memory size, register
-address width, which registers the master may write and their reset values. No firmware change is needed. A device
+address width, which registers the master may write and their reset values, and the `group` it is listed under (a new group goes
+into `I2C_DEVICE_GROUPS`). No firmware change is needed. A device
 that does more than hold memory gets a `behaviour` function (see `src/shared/bmp280.ts`): the app calls it with the
 device memory whenever the flight controller has changed it, and applies the memory writes it returns. What must
 happen on time is left to the bridge: `measure` (a register write starts a measurement that ends after a set time
 with a result, a mode change and a ready bit) and `readClear` (status bits a read clears), see `src/shared/ist8310.ts`; `writeClear` (status bits a register write
-clears) and `pageRegister` (a register that selects one of several pages of registers), see `src/shared/vl53l0x.ts`; `registerBytes` (several bytes behind every register address), see `src/shared/lm75.ts`, also for a sensor that takes a command byte and answers in the next read, see `src/shared/terarangerEvo.ts`; a `measure` with `repeat` and `overrunMask` (a sensor that measures on its own
+clears) and `pageRegister` (a register that selects one of several pages of registers), see `src/shared/vl53l0x.ts` (in `src/shared/bmp085.ts` the page register is the command register, so that one set of result registers returns what the command asked for); `registerBytes` (several bytes behind every register address), see `src/shared/lm75.ts`, also for a sensor that takes a command byte and answers in the next read, see `src/shared/terarangerEvo.ts`; a `measure` with `repeat` and `overrunMask` (a sensor that measures on its own
 in a continuous mode and flags results nobody read), see `src/shared/qmc5883l.ts`.
 
 ### UDP and INAV Configurator on the same computer
@@ -281,13 +370,13 @@ in the window and its model runs exactly as it does there, for as long as the ap
 
 | Tool | Description |
 | --- | --- |
-| `i2c_list_device_types` | device types with their addresses, default timing and parameters |
+| `i2c_list_device_types` | device types with their group (`display`, `baro`, `mag`, `airspeed`, `rangefinder`, `temperature`, `io`), addresses, default timing and parameters |
 | `i2c_status` | connection, firmware version of the bridge, bus counters, line hold with the levels of SDA and SCL, every device with its settings and counters |
 | `i2c_get_bus_log` | transactions with timestamps since `after_id`, optionally of one address; line holds included |
 | `i2c_read_memory` | registers of a device as the bridge has them, including what the flight controller wrote |
 | `i2c_connect`, `i2c_disconnect` | start on a serial port (`serial_port`) or on the PC simulator of the bridge (`tcp_port`); fails with the reason, e.g. when the port is open in another program |
 | `i2c_add_device`, `i2c_remove_device` | by type id and address, default timing and parameters unless given |
-| `i2c_set_device` | online / offline, timing (`addr_stretch_us`, `write_stretch_us`, `read_stretch_us`, `busy_after_write_us`, …), parameters (e.g. `fieldX` of the QMC5883L), rate of the "no answer" fault |
+| `i2c_set_device` | online / offline (off the bus with its state kept and its measurement going on, see "I2C device simulator"), timing (`addr_stretch_us`, `write_stretch_us`, `read_stretch_us`, `busy_after_write_us`, …), parameters (e.g. `fieldX` of the QMC5883L), rate of the "no answer" fault |
 | `i2c_hold_lines`, `i2c_release_lines` | the line hold: `lines` `sda` / `scl` / `both`, `duration_ms` or until released, optionally `after_device` |
 | `i2c_set_recording` | bus log on / off |
 
@@ -316,7 +405,7 @@ in the top bar; the app remembers it across restarts.
 | `src/renderer/src/adsb/` | simulator UI: map (Leaflet), aircraft list, form |
 | `firmware/` | ESP32 firmware of the I2C bridge (PlatformIO), its tests and PC build |
 | `src/shared/i2cBridge.ts` | UART protocol of the bridge: framing, payloads, request / response client, bus trace decoder |
-| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/ist8310.ts`, `src/shared/qmc5883l.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/lm75.ts`, `src/shared/terarangerEvo.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, IST8310, QMC5883L, MS4525DO, VL53L0X, LM75 and TeraRanger Evo models |
+| `src/shared/i2cDevices.ts`, `src/shared/ssd1306.ts`, `src/shared/bmp280.ts`, `src/shared/bmp085.ts`, `src/shared/bmp388.ts`, `src/shared/ist8310.ts`, `src/shared/qmc5883l.ts`, `src/shared/ak8963.ts`, `src/shared/ms4525.ts`, `src/shared/vl53l0x.ts`, `src/shared/vl53l1x.ts`, `src/shared/lm75.ts`, `src/shared/terarangerEvo.ts` | virtual device definitions (registers, access, reset values, timing), SSD1306 picture, BMP280, BMP085 / BMP180, BMP388, IST8310, QMC5883L, AK8963 (MPU-9250), MS4525DO, VL53L0X, VL53L1X, LM75 and TeraRanger Evo models |
 | `src/main/i2cSim.ts` | I2C simulator: configures the bridge, mirrors device memory, passes on memory writes |
 | `src/renderer/src/i2c/` | I2C simulator UI: device list, virtual display, I/O expander pins, sensor conditions and registers, timing, bus log |
 | `src/renderer/src/components/` | UI (Material Design 3) |

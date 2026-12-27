@@ -7,7 +7,7 @@ import {
   hasGenerators,
   deviceType,
   hexAddress,
-  I2C_DEVICE_TYPES,
+  deviceTypesByGroup,
   idleI2cStatus,
   newI2cDevice,
   oledRamSize,
@@ -248,8 +248,8 @@ function conditionsNote(device: I2cDeviceConfig, live: boolean): string | undefi
   // Without the bridge the functions stand still: nothing to derive from a value nobody measures.
   if (type && !live && hasGenerators(type, device)) return undefined
   const p = type ? deviceParamsAt(type, device, Date.now()) : (device.params ?? {})
-  if (device.type === 'bmp280') return `Standard atmosphere altitude at this pressure: ${pressureAltitudeM(p.pressureHpa ?? 1013.25).toFixed(0)} m`
-  if (device.type === 'ist8310' || device.type === 'qmc5883l') {
+  if (device.type === 'bmp280' || device.type === 'bmp388' || device.type === 'bmp085' || device.type === 'bmp180') return `Standard atmosphere altitude at this pressure: ${pressureAltitudeM(p.pressureHpa ?? 1013.25).toFixed(0)} m`
+  if (device.type === 'ist8310' || device.type === 'qmc5883l' || device.type === 'ak8963') {
     const [x, y, z] = [p.fieldX ?? 20, p.fieldY ?? 0, p.fieldZ ?? 43]
     return `Total field ${Math.hypot(x, y, z).toFixed(1)} µT (the Earth's field is 25-65 µT) · direction in the sensor's X-Y plane ${((Math.atan2(y, x) * 180) / Math.PI).toFixed(0)}°`
   }
@@ -260,6 +260,10 @@ function conditionsNote(device: I2cDeviceConfig, live: boolean): string | undefi
   if (device.type === 'vl53l0x') {
     const cm = Math.floor(Math.round(p.distanceMm ?? 0) / 10)
     return `INAV works in whole centimetres and takes 250 cm and more as out of range: this distance is ${cm < 250 ? `${cm} cm` : 'out of range'} for it.`
+  }
+  if (device.type === 'vl53l1x') {
+    const cm = Math.floor(Math.round(p.distanceMm ?? 0) / 10)
+    return `INAV works in whole centimetres and takes 300 cm and more as out of range: this distance is ${cm < 300 ? `${cm} cm` : 'out of range'} for it.`
   }
   if (device.type === 'teraranger_evo') return `With these conditions the sensor reports: ${evoReadingText(evoDistanceRaw(p))}.`
   return undefined
@@ -574,7 +578,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                   x: r.left,
                   y: r.bottom + 4,
                   onClose: () => setMenu(null),
-                  items: [{ header: 'Put a device on the simulated bus' }, ...I2C_DEVICE_TYPES.map((t) => ({ label: t.name, icon: t.icon, onClick: () => addDevice(t) }))]
+                  items: deviceTypesByGroup().flatMap((g) => [{ header: g.label }, ...g.types.map((t) => ({ label: t.name, icon: t.icon, onClick: () => addDevice(t) }))])
                 })
               }}
             >

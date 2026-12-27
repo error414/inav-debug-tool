@@ -155,6 +155,9 @@ constexpr uint32_t MAX_REG_WIDTH = 16;
  * value stays: a sensor in a continuous mode. `overMask` are bits of setReg that are set together with setMask when
  * the result before was not taken, i.e. the setMask bits were all still set, or more than one measurement was due
  * (data overrun). Both are worked out before the copy, so the copy may run over setReg and bring flags of its own.
+ * A device that is offline goes on measuring (firmware 0.17; before, going offline or online dropped the measurement
+ * and left the registers as they were). When a device goes online, a repeating measurement whose trigger value is
+ * in the register and that is not running is started.
  */
 constexpr uint32_t MAX_MEASURE_COPY = 16;
 struct Measure {

@@ -4,9 +4,10 @@
 //
 // The pretend flight controller looks for an OLED display at 0x3C / 0x3D, initialises it and keeps drawing; like
 // INAV it takes the controller for an SH1106 by the status byte and then writes two columns further right;
-// it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28
-// and a VL53L0X at 0x29 when they are there, reads the temperature of an LM75 at 0x48, the distance of a TeraRanger
-// Evo at 0x31 and runs a QMC5883L at 0x0D in continuous mode.
+// it also runs a light across a PCF8574 at 0x20 and takes measurements from a BMP280 at 0x76, a BMP085 / BMP180 or a BMP388 at 0x77, an IST8310 at 0x0E, an MS4525DO at 0x28
+// and a VL53L0X or a VL53L1X at 0x29 when they are there, reads the temperature of an LM75 at 0x48, the distance of a TeraRanger
+// Evo at 0x31, runs a QMC5883L at 0x0D in continuous mode and takes single measurements from an AK8963 (the compass
+// of an MPU-9250) at 0x0C.
 // One device on the bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from,
 // so that there is something to listen to.
 // When a line of the bus is held low (the line hold of the bridge) it does what INAV does once its starts have been
@@ -135,6 +136,31 @@ static void flightController() {
         bus.read(0x76, {0xF7}, 6);
         bus.write(0x76, {0xF4, 0x25});
       }
+      // An older barometer, if there is one (BMP085 / BMP180, chip id 0x55), driven the way INAV does it: the
+      // temperature is asked for and read, then the pressure with 8 samples; both come from the same registers.
+      {
+        const sim::Result id = bus.read(0x77, {0xD0}, 1);
+        if (id.ok && id.data[0] == 0x55) {
+          bus.write(0x77, {0xF4, 0x2E});
+          std::this_thread::sleep_for(6ms);
+          bus.read(0x77, {0xF6}, 2);
+          bus.write(0x77, {0xF4, 0xF4});
+          std::this_thread::sleep_for(27ms);
+          bus.read(0x77, {0xF6}, 3);
+        } else if (id.ok) {
+          // Not that one: a newer barometer (BMP388, chip id 0x50 in register 0x00), driven the way its datasheet
+          // describes: when both data-ready bits are set, pressure and temperature in one burst read; then, from
+          // sleep mode, the oversampling of the "drone" use case (pressure x8, temperature x1) and a forced
+          // measurement of both channels, two (register, value) pairs in one write.
+          const sim::Result chip = bus.read(0x77, {0x00}, 1);
+          if (chip.ok && chip.data[0] == 0x50) {
+            const sim::Result st = bus.read(0x77, {0x03}, 1);
+            if (st.ok && (st.data[0] & 0x60) == 0x60) bus.read(0x77, {0x04}, 6);
+            const sim::Result pwr = bus.read(0x77, {0x1B}, 1);
+            if (pwr.ok && (pwr.data[0] & 0x30) == 0x00) bus.write(0x77, {0x1C, 0x03, 0x1B, 0x13});
+          }
+        }
+      }
       // A compass, if there is one: single measurement, wait, read the result when it is ready.
       if (bus.read(0x0E, {0x00}, 1).ok) {
         bus.write(0x0E, {0x0A, 0x01});
@@ -171,6 +197,33 @@ static void flightController() {
           bus.write(0x29, {0xFF, 0x00});
           bus.write(0x29, {0x80, 0x00});
           bus.write(0x29, {0x00, 0x01});
+        } else {
+          // Not that one: its successor VL53L1X has 16-bit register addresses and is driven the way INAV does it,
+          // the register address in a write of its own and the data in a plain read after it.
+          auto rd = [](uint16_t reg, uint32_t len) {
+            if (!bus.write(0x29, {(uint8_t)(reg >> 8), (uint8_t)reg}).ok) return sim::Result();
+            return bus.read(0x29, {}, len);
+          };
+          const sim::Result model = rd(0x010F, 1);
+          if (model.ok && model.data[0] == 0xEA) {
+            const sim::Result mode = rd(0x0087, 1);
+            if (mode.ok && mode.data[0] != 0x40) {
+              // Active high interrupt, long distance mode with a budget of 33 ms, a ranging every 50 ms, start.
+              bus.write(0x29, {0x00, 0x30, 0x01});
+              bus.write(0x29, {0x00, 0x4B, 0x0A});
+              bus.write(0x29, {0x00, 0x5E, 0x00, 0x60});
+              const sim::Result osc = rd(0x00DE, 2);
+              const uint32_t pll = osc.ok ? (((uint32_t)osc.data[0] << 8 | osc.data[1]) & 0x3FF) : 0;
+              const uint32_t period = (uint32_t)(pll * 50 * 1.075);
+              bus.write(0x29, {0x00, 0x6C, (uint8_t)(period >> 24), (uint8_t)(period >> 16), (uint8_t)(period >> 8), (uint8_t)period});
+              bus.write(0x29, {0x00, 0x87, 0x40});
+            } else if (mode.ok) {
+              const sim::Result polarity = rd(0x0030, 1);
+              const sim::Result ready = rd(0x0031, 1);
+              if (polarity.ok && ready.ok && (ready.data[0] & 1) == ((polarity.data[0] & 0x10) ? 0 : 1)) rd(0x0096, 2);
+              bus.write(0x29, {0x00, 0x86, 0x01});
+            }
+          }
         }
       }
       // A temperature sensor, if there is one: the two bytes of its temperature register, as INAV reads an LM75.
@@ -200,6 +253,22 @@ static void flightController() {
           } else {
             const sim::Result st = bus.read(0x0D, {0x06}, 1);
             if (st.ok && (st.data[0] & 1)) bus.read(0x0D, {0x00}, 6);
+          }
+        }
+      }
+      // The compass of an MPU-9250, if there is one, driven the way INAV drives an AK8963: device id 0x48, then one
+      // single measurement with 16 bits after the other; the status first, the six data bytes and ST2 when it
+      // says they are new, and with that read the start of the next measurement.
+      {
+        const sim::Result id = bus.read(0x0C, {0x00}, 1);
+        if (id.ok && id.data[0] == 0x48) {
+          const sim::Result st = bus.read(0x0C, {0x02}, 1);
+          if (st.ok && (st.data[0] & 1)) {
+            bus.read(0x0C, {0x03}, 7);
+            bus.write(0x0C, {0x0A, 0x11});
+          } else {
+            const sim::Result mode = bus.read(0x0C, {0x0A}, 1);
+            if (mode.ok && (mode.data[0] & 0x0F) == 0x00) bus.write(0x0C, {0x0A, 0x11});
           }
         }
       }

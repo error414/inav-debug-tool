@@ -122,6 +122,18 @@ A register map can also do things a sensor does on its own, at the right moment 
   memory of the device locked for the PC meanwhile; a transaction that begins in the middle of it finds it finished
   under the acknowledge of the first address the bridge answers (firmware 0.16).
 
+**Offline and online** (`DEV_ONLINE`): an offline device is off the bus, not off the supply. Its address is not
+acknowledged (the bridge follows the transaction as one of another device); memory, write mask, rules, timing,
+register pointer and the state of a display controller stay, and the PC reads and writes the memory as before. A
+busy time after a write is over. A measurement goes on while the device is offline (firmware 0.17): a single one
+ends when it is due, a repeating one keeps its rhythm, sets data ready and, with an overrun mask, the overrun bits.
+Going online restarts the power-on delay; and a repeating measurement whose trigger value is in the register but
+which is not running – the PC wrote the register, or the rule came after the value – is started then, so the
+registers of a device on the bus never say "continuous" in vain. Up to firmware 0.16 `DEV_ONLINE` dropped the
+measurement in both directions and kept the registers: only a new write of the trigger register by the master
+restarted it, and a master that does not set the sensor up again (INAV with a VL53L1X after an unplug) polled a
+data-ready bit that never came. There is no power cycle; `DEV_REMOVE` and `DEV_ADD` give a zeroed device.
+
 ### Timing
 
 Per device, changeable at any time:
@@ -238,7 +250,7 @@ Little-endian. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over `cmd` .. end o
 | 0x10 | DEV_ADD | addr u8, kind u8, register address bytes u8, flags u8 (bit 0 auto-increment, bit 1 writes are register/value pairs), memory size u16, timing | memory size u16. The device starts offline, zeroed (SSD1306, SH1106, SH1107: datasheet reset state; their memory size is fixed), fully writable. |
 | 0x11 | DEV_REMOVE | addr u8 | – |
 | 0x12 | DEV_SET_TIMING | addr u8, timing | – |
-| 0x13 | DEV_ONLINE | addr u8, online u8 | – (online restarts the power-on delay) |
+| 0x13 | DEV_ONLINE | addr u8, online u8 | – (offline: the address is not acknowledged, the state stays and a measurement goes on, firmware 0.17; online restarts the power-on delay and starts a repeating measurement whose trigger value is set; see "Offline and online") |
 | 0x14 | DEV_READ_CLEAR | addr u8, then per rule: first u16, last u16, target u16, mask u8 (0-4 rules, replaces all) | – (register maps only, firmware 0.3) |
 | 0x15 | DEV_MEASURE | addr u8 alone switches it off; else trigReg u16, trigMask u8, trigValue u8, delayUs u32, clearReg u16, clearMask u8, setReg u16, setMask u8, condReg u16, condMask u8, copyDst u16, copySrc u16, copyLen u8 (≤ 16), optionally flags u8 (bit 0: clear at the start, firmware 0.8; bit 1: repeat, needs delayUs > 0 and not bit 0, firmware 0.13), optionally after the flags overrun mask u8 (firmware 0.13) | – (register maps only, firmware 0.3) |
 | 0x16 | DEV_FAULT | addr u8, fault u8 (0 no answer), count u16, of u16 (count ≤ of; count 0 = off) | – (firmware 0.5) |
@@ -271,7 +283,7 @@ Typical session: `HELLO`, `RESET`, per device `DEV_ADD` → `MEM_WRITE` of the w
 
 `pio run -e sim` builds the same engine and protocol code for the PC, with a simulated bus and a pretend flight
 controller that looks for an OLED display (writing two columns further right when the status byte says SH1106) and keeps drawing on it, runs a light across a PCF8574 at 0x20 and takes
-measurements from a BMP280 at 0x76, an IST8310 at 0x0E, an MS4525DO at 0x28, a VL53L0X at 0x29, an LM75 at 0x48 and a TeraRanger Evo at 0x31 (who am I, then trigger and a read of three bytes), and runs a QMC5883L at 0x0D in continuous mode. Like a real driver its master does not start while a line of the bus is low, and when that lasts 10 ms the flight controller clocks the bus by hand (8 pulses, then a START and a STOP) and tries again, so a line hold can be tried without hardware. One device on that bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from, something to listen to. It speaks the UART protocol on stdin / stdout:
+measurements from a BMP280 at 0x76, a BMP085 / BMP180 or a BMP388 at 0x77, an IST8310 at 0x0E, an MS4525DO at 0x28, a VL53L0X or VL53L1X at 0x29, an LM75 at 0x48 and a TeraRanger Evo at 0x31 (who am I, then trigger and a read of three bytes), runs a QMC5883L at 0x0D in continuous mode and takes single measurements from an AK8963 (the compass of an MPU-9250) at 0x0C. Like a real driver its master does not start while a line of the bus is low, and when that lasts 10 ms the flight controller clocks the bus by hand (8 pulses, then a START and a STOP) and tries again, so a line hold can be tried without hardware. One device on that bus is not the bridge's: a "real" EEPROM at 0x50 the flight controller reads four bytes from, something to listen to. It speaks the UART protocol on stdin / stdout:
 
 ```
 node firmware/host/tcp-bridge.mjs      # serves it on tcp://127.0.0.1:5770
