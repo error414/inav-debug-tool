@@ -14,6 +14,7 @@ enum DeviceKind : uint8_t {
   KIND_SAMPLE = 3,   // sensor without registers: every read returns the latest sample from its first byte
   KIND_SH1106 = 4,   // OLED controller with 132 columns of display RAM behind a 128 column panel (firmware 0.11)
   KIND_SH1107 = 5,   // OLED controller for 128x128 panels (firmware 0.11)
+  KIND_DS2482 = 6,   // I2C to 1-Wire bridge DS2482-100 / DS2482-800 with the 1-Wire devices behind it (firmware 0.19)
   KIND_COUNT
 };
 
@@ -96,6 +97,80 @@ constexpr uint32_t PCF8574_MEM = 2;
 constexpr uint32_t SAMPLE_STALE_MASK = 0;  // ORed into the first byte of a read while the sample is stale
 constexpr uint32_t SAMPLE_PERIOD = 2;      // u16, microseconds between two samples of the sensor; 0 = never stale
 constexpr uint32_t SAMPLE_DATA = 4;        // the sample, set by the PC; reads past its end return 0xFF
+
+// DS2482 memory image (firmware 0.19): the registers of the bridge chip, the state of its 1-Wire lines and the
+// 1-Wire devices on them. The PC describes the devices (which line, ROM code, what a temperature conversion is going
+// to give); the I2C core does the 1-Wire protocol slot by slot, because the master asks for the result of every
+// command within microseconds, and a ROM search depends bit by bit on the answer before.
+//
+// A 1-Wire device here is a thermometer with a scratchpad, the way the DS18B20, DS18S20, DS1822 and their
+// relatives work: ROM commands (search, alarm search, read, match, skip), Convert T, read / write / copy / recall
+// scratchpad, read power supply. What makes one of them a DS18B20 (family code, resolution, conversion time, the
+// bytes of the scratchpad) is in its record and is the PC's business.
+constexpr uint32_t OW_STATUS = 0;      // status register; 1WB and LL are brought up to date when it is read
+constexpr uint32_t OW_READ_DATA = 1;   // read data register
+constexpr uint32_t OW_CONFIG = 2;      // configuration register, the low nibble
+constexpr uint32_t OW_CHANNEL = 3;     // selected 1-Wire line, 0-7
+constexpr uint32_t OW_POINTER = 4;     // read pointer: 0 status, 1 read data, 2 channel selection, 3 configuration
+constexpr uint32_t OW_CHANNELS = 5;    // set by the PC: 1 (DS2482-100) or 8 (DS2482-800)
+constexpr uint32_t OW_SLAVES = 6;      // set by the PC: number of records in use
+constexpr uint32_t OW_SHORTED = 7;     // set by the PC: bit n = line n is shorted to ground
+constexpr uint32_t OW_RESETS = 8;      // u32, 1-Wire resets
+constexpr uint32_t OW_SLOTS = 12;      // u32, 1-Wire time slots
+constexpr uint32_t OW_LAST_ROM = 16;   // the last ROM command and the last function command any device got
+constexpr uint32_t OW_LAST_FN = 17;
+constexpr uint32_t OW_SPU_ACTIVE = 18; // the strong pullup is on (it ends with the next 1-Wire command)
+// One 1-Wire line: where the devices on it are in the protocol.
+constexpr uint32_t OW_BUS = 32;
+constexpr uint32_t OW_BUS_SIZE = 8;
+enum : uint8_t { OWB_PHASE = 0, OWB_POS = 1, OWB_SHIFT = 2, OWB_CMD = 3, OWB_STEP = 4, OWB_SEL = 6 /* u16: devices still addressed */ };
+enum : uint8_t {
+  OWP_IDLE = 0,    // no reset yet: nobody listens
+  OWP_ROM_CMD,     // after a reset: 8 bits of ROM command
+  OWP_SEARCH,      // search ROM: per bit of the ROM code two read slots and one write slot (OWB_STEP)
+  OWP_READ_ROM,    // 64 read slots
+  OWP_MATCH,       // 64 write slots
+  OWP_FN_CMD,      // 8 bits of function command
+  OWP_FN_READ,     // read scratchpad: 9 bytes, then ones
+  OWP_FN_WRITE,    // write scratchpad
+  OWP_FN_STATUS,   // read slots answer "busy" (0) or "done" (1), or the power supply
+  OWP_DEAD,        // a command nobody knows, or nobody addressed: the line stays high until the next reset
+};
+// One 1-Wire device.
+constexpr uint32_t OW_SLAVE = 96;
+constexpr uint32_t OW_SLAVE_SIZE = 40;
+constexpr uint32_t OW_MAX_SLAVES = 16;
+constexpr uint32_t DS2482_MEM = OW_SLAVE + OW_MAX_SLAVES * OW_SLAVE_SIZE;
+enum : uint8_t {
+  OWS_FLAGS = 0,       // PC: bit 0 on the line, bit 1 parasite powered
+  OWS_CHANNEL = 1,     // PC: the line it is on
+  OWS_ROM = 2,         // PC: 8 bytes, family code first, CRC last
+  OWS_PAD = 10,        // scratchpad, 9 bytes; the last one is the CRC, worked out when the scratchpad is read
+  OWS_EEPROM = 19,     // 3 bytes: what copy scratchpad stores and recall brings back (TH, TL, configuration)
+  OWS_NEXT = 22,       // PC: bytes 0, 1, 6 and 7 of the scratchpad after the next conversion
+  OWS_WRITE_LEN = 26,  // PC: bytes write scratchpad takes, 0-3; they go to the scratchpad from byte 2 on
+  OWS_CFG_MASK = 27,   // PC: the third of them keeps only these bits ...
+  OWS_CFG_FIXED = 28,  // PC: ... and always has these
+  OWS_TEMP_SHIFT = 29, // PC: the temperature word shifted right by this is what TH and TL are compared with
+  OWS_STATE = 30,      // core: bit 0 converting, bit 1 alarm flag, bit 2 copying to the EEPROM
+  OWS_EEPROM_MS = 31,  // PC: time copy scratchpad takes, ms
+  OWS_CONV_US = 32,    // PC: u32, time a conversion takes
+  OWS_CONVERSIONS = 36,  // core: u16, conversions done
+};
+enum : uint8_t { OWS_FLAG_PRESENT = 1, OWS_FLAG_PARASITE = 2 };
+enum : uint8_t { OWS_CONVERTING = 1, OWS_ALARM = 2, OWS_COPYING = 4 };
+enum : uint8_t { OW_ST_1WB = 0x01, OW_ST_PPD = 0x02, OW_ST_SD = 0x04, OW_ST_LL = 0x08, OW_ST_RST = 0x10, OW_ST_SBR = 0x20, OW_ST_TSB = 0x40, OW_ST_DIR = 0x80 };
+enum : uint8_t { OW_CFG_APU = 0x01, OW_CFG_SPU = 0x04, OW_CFG_1WS = 0x08 };
+// 1-Wire timing of the DS2482, typical values of the datasheet, in tenths of a microsecond: a time slot, and a reset
+// (tRSTL + tRSTH), at standard and at overdrive speed.
+constexpr uint32_t OW_SLOT_STD = 693, OW_SLOT_OVD = 105, OW_RESET_STD = 11840, OW_RESET_OVD = 1460;
+
+/** Registers of the bridge chip after power-on or a device reset. */
+inline void ds2482Reset(uint8_t* mem) {
+  for (uint32_t i = 0; i < DS2482_MEM; i++) mem[i] = 0;
+  mem[OW_STATUS] = OW_ST_RST | OW_ST_LL;
+  mem[OW_CHANNELS] = 1;
+}
 
 // Register map only: things a sensor does on its own, described by the PC and carried out by the I2C core.
 
@@ -238,6 +313,11 @@ struct Device {
   uint8_t argsLeft = 0;
   uint8_t argIdx = 0;
   uint8_t args[6] = {};
+  // DS2482: the time of the byte in hand, until when 1WB is set, and until when each 1-Wire device is busy with a
+  // conversion or with its EEPROM. `cmd` is the command that waits for its parameter (argsLeft).
+  uint64_t owNow = 0;
+  uint64_t owBusyUntil = 0;
+  uint64_t owEnd[OW_MAX_SLAVES] = {};
 
   // ---- statistics, written by the I2C core, read (racily, they are only counters) by the UART core ----
   volatile uint32_t transactions = 0;
@@ -245,6 +325,7 @@ struct Device {
   volatile uint32_t bytesRead = 0;
   volatile uint32_t busyNacks = 0;
   volatile uint32_t faultNacks = 0;  // addresses not acknowledged because of a simulated fault
+  volatile uint32_t measOverlaps = 0;  // writes that asked for a measurement while one was running (firmware 0.19)
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -452,12 +533,362 @@ ENGINE_INLINE void ssd1306Write(Device* d, uint8_t b) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// DS2482 and its 1-Wire lines
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Dallas / Maxim CRC-8 (x^8 + x^5 + x^4 + 1), as in ROM codes and scratchpads. */
+ENGINE_INLINE uint8_t owCrc8(const uint8_t* p, uint32_t n) {
+  uint8_t crc = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    uint8_t b = p[i];
+    for (uint32_t k = 0; k < 8; k++) {
+      const uint8_t mix = (crc ^ b) & 1;
+      crc >>= 1;
+      if (mix) crc ^= 0x8C;
+      b >>= 1;
+    }
+  }
+  return crc;
+}
+
+ENGINE_INLINE uint8_t* owSlave(Device* d, uint32_t i) { return d->mem + OW_SLAVE + i * OW_SLAVE_SIZE; }
+ENGINE_INLINE uint32_t owSlaveCount(const Device* d) { return d->mem[OW_SLAVES] > OW_MAX_SLAVES ? OW_MAX_SLAVES : d->mem[OW_SLAVES]; }
+ENGINE_INLINE uint8_t owRomBit(const uint8_t* s, uint32_t bit) { return (s[OWS_ROM + (bit >> 3)] >> (bit & 7)) & 1; }
+ENGINE_INLINE void owCount(uint8_t* p) {
+  if (++p[0] == 0 && ++p[1] == 0 && ++p[2] == 0) ++p[3];
+}
+
+/** What a conversion or an EEPROM write that is over leaves behind. Called before anything looks at the devices. */
+ENGINE_INLINE void owService(Device* d) {
+  const uint32_t n = owSlaveCount(d);
+  hal::work(10 + 6 * n);
+  for (uint32_t i = 0; i < n; i++) {
+    uint8_t* s = owSlave(d, i);
+    if (!(s[OWS_STATE] & (OWS_CONVERTING | OWS_COPYING)) || d->owNow < d->owEnd[i]) continue;
+    if (s[OWS_STATE] & OWS_CONVERTING) {
+      s[OWS_PAD] = s[OWS_NEXT];
+      s[OWS_PAD + 1] = s[OWS_NEXT + 1];
+      s[OWS_PAD + 6] = s[OWS_NEXT + 2];
+      s[OWS_PAD + 7] = s[OWS_NEXT + 3];
+      // The alarm flag: the temperature against the limits in the EEPROM, in the resolution of the limits.
+      const int32_t t = (int16_t)(s[OWS_PAD] | (uint16_t)s[OWS_PAD + 1] << 8) >> (s[OWS_TEMP_SHIFT] & 15);
+      const bool alarm = t > (int8_t)s[OWS_EEPROM] || t < (int8_t)s[OWS_EEPROM + 1];
+      s[OWS_STATE] = alarm ? s[OWS_STATE] | OWS_ALARM : s[OWS_STATE] & (uint8_t)~OWS_ALARM;
+      if (++s[OWS_CONVERSIONS] == 0) ++s[OWS_CONVERSIONS + 1];
+    }
+    s[OWS_STATE] &= (uint8_t)~(OWS_CONVERTING | OWS_COPYING);
+  }
+}
+
+/** A byte the devices on a line have received in full: a ROM command, a function command or scratchpad data. */
+ENGINE_INLINE void owByte(Device* d, uint8_t* bus, uint8_t b) {
+  uint8_t* m = d->mem;
+  const uint32_t n = owSlaveCount(d);
+  uint32_t sel = bus[OWB_SEL] | (uint32_t)bus[OWB_SEL + 1] << 8;
+  hal::work(30 + 20 * n);
+  bus[OWB_POS] = 0;
+  bus[OWB_SHIFT] = 0;
+  if (bus[OWB_PHASE] == OWP_ROM_CMD) {
+    m[OW_LAST_ROM] = b;
+    bus[OWB_CMD] = b;
+    bus[OWB_STEP] = 0;
+    if (b == 0xF0) bus[OWB_PHASE] = OWP_SEARCH;
+    else if (b == 0xEC) {
+      // Alarm search: only the devices whose last conversion was outside their limits take part.
+      for (uint32_t i = 0; i < n; i++)
+        if (!(owSlave(d, i)[OWS_STATE] & OWS_ALARM)) sel &= ~(1u << i);
+      bus[OWB_SEL] = (uint8_t)sel;
+      bus[OWB_SEL + 1] = (uint8_t)(sel >> 8);
+      bus[OWB_PHASE] = OWP_SEARCH;
+    } else if (b == 0x33) bus[OWB_PHASE] = OWP_READ_ROM;
+    else if (b == 0x55) bus[OWB_PHASE] = OWP_MATCH;
+    else if (b == 0xCC) bus[OWB_PHASE] = sel ? OWP_FN_CMD : OWP_DEAD;
+    else bus[OWB_PHASE] = OWP_DEAD;
+    return;
+  }
+  if (bus[OWB_PHASE] == OWP_FN_CMD) {
+    m[OW_LAST_FN] = b;
+    bus[OWB_CMD] = b;
+    bus[OWB_STEP] = 0;
+    if (b == 0x44 || b == 0x48) {
+      // Convert T, copy scratchpad: the device is busy for a while; read slots say for how long.
+      for (uint32_t i = 0; i < n; i++) {
+        if (!(sel >> i & 1)) continue;
+        uint8_t* s = owSlave(d, i);
+        uint64_t us;
+        if (b == 0x44) {
+          s[OWS_STATE] |= OWS_CONVERTING;
+          us = s[OWS_CONV_US] | (uint32_t)s[OWS_CONV_US + 1] << 8 | (uint32_t)s[OWS_CONV_US + 2] << 16 | (uint32_t)s[OWS_CONV_US + 3] << 24;
+        } else {
+          for (uint32_t k = 0; k < 3 && k < s[OWS_WRITE_LEN]; k++) s[OWS_EEPROM + k] = s[OWS_PAD + 2 + k];
+          s[OWS_STATE] |= OWS_COPYING;
+          us = (uint32_t)s[OWS_EEPROM_MS] * 1000u;
+        }
+        const uint64_t end = d->owNow + us * hal::TICKS_PER_US;
+        if (end > d->owEnd[i] || d->owEnd[i] <= d->owNow) d->owEnd[i] = end;
+      }
+      bus[OWB_PHASE] = OWP_FN_STATUS;
+    } else if (b == 0xBE) {
+      for (uint32_t i = 0; i < n; i++)
+        if (sel >> i & 1) owSlave(d, i)[OWS_PAD + 8] = owCrc8(owSlave(d, i) + OWS_PAD, 8);
+      bus[OWB_PHASE] = OWP_FN_READ;
+    } else if (b == 0x4E) bus[OWB_PHASE] = OWP_FN_WRITE;
+    else if (b == 0xB8) {
+      for (uint32_t i = 0; i < n; i++) {
+        if (!(sel >> i & 1)) continue;
+        uint8_t* s = owSlave(d, i);
+        for (uint32_t k = 0; k < 3 && k < s[OWS_WRITE_LEN]; k++) s[OWS_PAD + 2 + k] = s[OWS_EEPROM + k];
+      }
+      bus[OWB_PHASE] = OWP_FN_STATUS;
+    } else if (b == 0xB4) bus[OWB_PHASE] = OWP_FN_STATUS;
+    else bus[OWB_PHASE] = OWP_DEAD;
+    return;
+  }
+  // Write scratchpad: TH, TL and, where the device has one, the configuration register.
+  const uint32_t idx = bus[OWB_STEP];
+  for (uint32_t i = 0; i < n; i++) {
+    if (!(sel >> i & 1)) continue;
+    uint8_t* s = owSlave(d, i);
+    if (idx >= s[OWS_WRITE_LEN] || idx >= 3) continue;
+    s[OWS_PAD + 2 + idx] = idx == 2 ? (uint8_t)((b & s[OWS_CFG_MASK]) | s[OWS_CFG_FIXED]) : b;
+  }
+  if (idx < 3) bus[OWB_STEP] = (uint8_t)(idx + 1);
+}
+
+/**
+ * One time slot on the selected line. `w` is what the master sends: 0 is a write-zero slot, 1 a write-one slot,
+ * which is also how it reads. Returns the level of the line at the sample point: 0 when the master or any device
+ * pulls it low.
+ */
+ENGINE_INLINE uint8_t owSlot(Device* d, uint8_t w) {
+  uint8_t* m = d->mem;
+  const uint32_t chan = m[OW_CHANNEL] & 7;
+  uint8_t* bus = m + OW_BUS + chan * OW_BUS_SIZE;
+  const uint32_t n = owSlaveCount(d);
+  hal::work(40 + 14 * n);
+  owCount(m + OW_SLOTS);
+  if (m[OW_SHORTED] >> chan & 1) return 0;
+  uint32_t sel = bus[OWB_SEL] | (uint32_t)bus[OWB_SEL + 1] << 8;
+  const uint8_t phase = bus[OWB_PHASE];
+  const uint32_t pos = bus[OWB_POS];
+  uint8_t out = w;
+  if (phase == OWP_IDLE || phase == OWP_DEAD) return out;
+  if (phase == OWP_ROM_CMD || phase == OWP_FN_CMD || phase == OWP_FN_WRITE) {
+    bus[OWB_SHIFT] |= (uint8_t)(w << pos);
+    if (pos < 7) bus[OWB_POS] = (uint8_t)(pos + 1);
+    else owByte(d, bus, bus[OWB_SHIFT]);
+    return out;
+  }
+  if (phase == OWP_SEARCH) {
+    const uint32_t step = bus[OWB_STEP];
+    if (step < 2) {
+      // Every device still in the search sends the bit of its ROM code, then the complement of it.
+      if (w)
+        for (uint32_t i = 0; i < n; i++)
+          if ((sel >> i & 1) && owRomBit(owSlave(d, i), pos) == step) out = 0;
+      bus[OWB_STEP] = (uint8_t)(step + 1);
+      return out;
+    }
+    // The direction the master takes: the devices with the other bit drop out.
+    for (uint32_t i = 0; i < n; i++)
+      if ((sel >> i & 1) && owRomBit(owSlave(d, i), pos) != w) sel &= ~(1u << i);
+    bus[OWB_STEP] = 0;
+  } else if (phase == OWP_MATCH) {
+    for (uint32_t i = 0; i < n; i++)
+      if ((sel >> i & 1) && owRomBit(owSlave(d, i), pos) != w) sel &= ~(1u << i);
+  } else if (phase == OWP_READ_ROM) {
+    // More than one device on the line: their codes are ANDed, as on the wire.
+    if (w)
+      for (uint32_t i = 0; i < n; i++)
+        if ((sel >> i & 1) && !owRomBit(owSlave(d, i), pos)) out = 0;
+  } else if (phase == OWP_FN_READ) {
+    const uint32_t idx = bus[OWB_STEP];
+    if (w && idx < 9)
+      for (uint32_t i = 0; i < n; i++)
+        if ((sel >> i & 1) && !(owSlave(d, i)[OWS_PAD + idx] >> pos & 1)) out = 0;
+    if (pos < 7) bus[OWB_POS] = (uint8_t)(pos + 1);
+    else {
+      bus[OWB_POS] = 0;
+      if (idx < 9) bus[OWB_STEP] = (uint8_t)(idx + 1);
+    }
+    return out;
+  } else {
+    // OWP_FN_STATUS. Read power supply: a parasite powered device answers 0. Otherwise: 0 while a device is busy;
+    // one on parasite power cannot say so, it needs the line high to live on.
+    if (w)
+      for (uint32_t i = 0; i < n; i++) {
+        if (!(sel >> i & 1)) continue;
+        const uint8_t* s = owSlave(d, i);
+        const bool parasite = s[OWS_FLAGS] & OWS_FLAG_PARASITE;
+        if (bus[OWB_CMD] == 0xB4 ? parasite : (!parasite && (s[OWS_STATE] & (OWS_CONVERTING | OWS_COPYING)) && d->owNow < d->owEnd[i])) out = 0;
+      }
+    return out;
+  }
+  // Search, match and read ROM: 64 bits, then the devices left wait for a function command.
+  bus[OWB_SEL] = (uint8_t)sel;
+  bus[OWB_SEL + 1] = (uint8_t)(sel >> 8);
+  if (pos < 63) bus[OWB_POS] = (uint8_t)(pos + 1);
+  else {
+    bus[OWB_POS] = 0;
+    bus[OWB_SHIFT] = 0;
+    bus[OWB_PHASE] = sel ? OWP_FN_CMD : OWP_DEAD;
+  }
+  return out;
+}
+
+/** Reset pulse on the selected line: every device on it starts over and answers with a presence pulse. */
+ENGINE_INLINE void owResetPulse(Device* d) {
+  uint8_t* m = d->mem;
+  const uint32_t chan = m[OW_CHANNEL] & 7;
+  uint8_t* bus = m + OW_BUS + chan * OW_BUS_SIZE;
+  const uint32_t n = owSlaveCount(d);
+  hal::work(40 + 8 * n);
+  owCount(m + OW_RESETS);
+  uint32_t sel = 0;
+  const bool shorted = m[OW_SHORTED] >> chan & 1;
+  if (!shorted)
+    for (uint32_t i = 0; i < n; i++) {
+      const uint8_t* s = owSlave(d, i);
+      if ((s[OWS_FLAGS] & OWS_FLAG_PRESENT) && s[OWS_CHANNEL] == chan) sel |= 1u << i;
+    }
+  bus[OWB_PHASE] = shorted ? OWP_IDLE : OWP_ROM_CMD;
+  bus[OWB_POS] = 0;
+  bus[OWB_SHIFT] = 0;
+  bus[OWB_STEP] = 0;
+  bus[OWB_SEL] = (uint8_t)sel;
+  bus[OWB_SEL + 1] = (uint8_t)(sel >> 8);
+  m[OW_STATUS] = (m[OW_STATUS] & (uint8_t)~(OW_ST_PPD | OW_ST_SD)) | (shorted ? OW_ST_SD : sel ? OW_ST_PPD : 0);
+}
+
+/** 1WB is set for `tenths` tenths of a microsecond from now. */
+ENGINE_INLINE void owBusy(Device* d, uint32_t tenths) { d->owBusyUntil = d->owNow + (uint64_t)tenths * hal::TICKS_PER_US / 10; }
+
+/** A 1-Wire command begins: a strong pullup that is on ends with it, and the SPU bit goes back to 0. */
+ENGINE_INLINE void owCommandBegins(Device* d) {
+  uint8_t* m = d->mem;
+  if (!m[OW_SPU_ACTIVE]) return;
+  m[OW_SPU_ACTIVE] = 0;
+  m[OW_CONFIG] &= (uint8_t)~OW_CFG_SPU;
+}
+
+/**
+ * Whether the DS2482 acknowledges a byte of a write, decided before the acknowledge. The datasheet: a command code
+ * that is not valid is not acknowledged; a 1-Wire command, write configuration and channel select are not while
+ * 1WB is set, and then the command is ignored; a pointer code or a channel selection code that is not valid is not.
+ */
+ENGINE_INLINE bool ds2482Accepts(const Device* d, uint8_t b) {
+  const uint8_t* m = d->mem;
+  const bool eight = m[OW_CHANNELS] > 1;
+  if (d->argsLeft) {
+    // Pointer codes: status, read data, configuration, and channel selection where there is one.
+    if (d->cmd == 0xE1) return b == 0xF0 || b == 0xE1 || b == 0xC3 || (eight && b == 0xD2);
+    if (d->cmd == 0xC3) return (b & 0x0F) < 8 && (b >> 4) == (0x0F - (b & 0x0F));
+    return true;
+  }
+  if (b == 0xF0 || b == 0xE1) return true;
+  const bool busy = d->owNow < d->owBusyUntil;
+  if (b == 0xD2 || b == 0xB4 || b == 0x87 || b == 0xA5 || b == 0x96 || b == 0x78) return !busy;
+  if (b == 0xC3) return eight && !busy;
+  return false;
+}
+
+/** One byte of a write the DS2482 has acknowledged. */
+ENGINE_INLINE void ds2482Write(Device* d, uint8_t b) {
+  uint8_t* m = d->mem;
+  owService(d);
+  const bool overdrive = m[OW_CONFIG] & OW_CFG_1WS;
+  const uint32_t slot = overdrive ? OW_SLOT_OVD : OW_SLOT_STD;
+  if (d->argsLeft) {
+    d->argsLeft = 0;
+    const uint8_t c = d->cmd;
+    if (c == 0xE1) m[OW_POINTER] = b == 0xF0 ? 0 : b == 0xE1 ? 1 : b == 0xD2 ? 2 : 3;
+    else if (c == 0xD2) {
+      // Taken only when the upper nibble is the complement of the lower one. Bit 1 does not exist.
+      if ((b >> 4) == ((~b) & 0x0F)) {
+        m[OW_CONFIG] = b & (OW_CFG_APU | OW_CFG_SPU | OW_CFG_1WS);
+        if (!(b & OW_CFG_SPU)) m[OW_SPU_ACTIVE] = 0;
+        m[OW_STATUS] &= (uint8_t)~OW_ST_RST;
+      }
+      m[OW_POINTER] = 3;
+    } else if (c == 0xC3) {
+      m[OW_CHANNEL] = b & 7;
+      m[OW_POINTER] = 2;
+    } else if (c == 0x87) {
+      owCommandBegins(d);
+      const uint8_t r = owSlot(d, b >> 7);
+      m[OW_STATUS] = (m[OW_STATUS] & (uint8_t)~OW_ST_SBR) | (r ? OW_ST_SBR : 0);
+      if (m[OW_CONFIG] & OW_CFG_SPU) m[OW_SPU_ACTIVE] = 1;
+      owBusy(d, slot);
+      m[OW_POINTER] = 0;
+    } else if (c == 0xA5) {
+      owCommandBegins(d);
+      for (uint32_t i = 0; i < 8; i++) owSlot(d, (b >> i) & 1);
+      if (m[OW_CONFIG] & OW_CFG_SPU) m[OW_SPU_ACTIVE] = 1;
+      owBusy(d, 8 * slot);
+      m[OW_POINTER] = 0;
+    } else if (c == 0x78) {
+      // Two read slots and the write slot the answers ask for; with two zeros (devices on both branches) the
+      // direction is the one the master gave.
+      owCommandBegins(d);
+      const uint8_t id = owSlot(d, 1), cmp = owSlot(d, 1);
+      const uint8_t dir = (!id && !cmp) ? b >> 7 : id;
+      owSlot(d, dir);
+      m[OW_STATUS] = (m[OW_STATUS] & (uint8_t)~(OW_ST_SBR | OW_ST_TSB | OW_ST_DIR)) | (id ? OW_ST_SBR : 0) | (cmp ? OW_ST_TSB : 0) | (dir ? OW_ST_DIR : 0);
+      owBusy(d, 3 * slot);
+      m[OW_POINTER] = 0;
+    }
+    return;
+  }
+  if (b == 0xF0) {
+    // Device reset: the registers of the bridge chip; the 1-Wire devices know nothing of it.
+    m[OW_STATUS] = OW_ST_RST | OW_ST_LL;
+    m[OW_CONFIG] = 0;
+    m[OW_CHANNEL] = 0;
+    m[OW_POINTER] = 0;
+    m[OW_SPU_ACTIVE] = 0;
+    d->owBusyUntil = 0;
+  } else if (b == 0xB4) {
+    owCommandBegins(d);
+    owResetPulse(d);
+    owBusy(d, overdrive ? OW_RESET_OVD : OW_RESET_STD);
+    m[OW_POINTER] = 0;
+  } else if (b == 0x96) {
+    owCommandBegins(d);
+    uint8_t v = 0;
+    for (uint32_t i = 0; i < 8; i++) v |= (uint8_t)(owSlot(d, 1) << i);
+    m[OW_READ_DATA] = v;
+    owBusy(d, 8 * slot);
+    m[OW_POINTER] = 0;
+  } else {
+    d->cmd = b;
+    d->argsLeft = 1;
+  }
+}
+
+/** The register the read pointer is at; the same one for every byte of a read. */
+ENGINE_INLINE uint8_t ds2482Read(Device* d) {
+  uint8_t* m = d->mem;
+  owService(d);
+  const uint8_t ptr = m[OW_POINTER];
+  if (ptr == 1) return m[OW_READ_DATA];
+  if (ptr == 2) return (uint8_t)(0xB8 - 7 * (m[OW_CHANNEL] & 7));
+  if (ptr == 3) return m[OW_CONFIG];
+  // Status: busy until the 1-Wire command is over; the level of the selected line, high unless it is shorted.
+  uint8_t st = m[OW_STATUS] & (uint8_t)~(OW_ST_1WB | OW_ST_LL);
+  if (d->owNow < d->owBusyUntil) st |= OW_ST_1WB;
+  if (!(m[OW_SHORTED] >> (m[OW_CHANNEL] & 7) & 1)) st |= OW_ST_LL;
+  m[OW_STATUS] = st;
+  return st;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Model dispatch used by the engine
 // ---------------------------------------------------------------------------------------------------------------
 
 ENGINE_INLINE void modelWriteBegin(Device* d) {
   d->ctrl = SSD_CTRL_EXPECT;
   d->sub = 0;
+  if (d->kind == KIND_DS2482) d->argsLeft = 0;  // a parameter comes in the transaction of its command
 }
 
 /** True when byte `idx` of a write transaction is going to change `mem` (so the sequence lock must be taken). */
@@ -486,6 +917,15 @@ ENGINE_INLINE void regmapAdvance(Device* d, uint32_t p) {
   else d->ptr = d->paging.enabled ? (d->ptr + 1) & 0xFF : p + 1;
 }
 
+/**
+ * True while a measurement is really running: one was started, and it has not been called off by taking the
+ * trigger value out of the register (`trigger` is that register as it is, or as it was before a write to it).
+ */
+ENGINE_INLINE bool measuring(const Device* d, uint8_t trigger) {
+  const Measure& ms = d->measure;
+  return d->measPending && (ms.clearAtStart || (trigger & ms.trigMask) == ms.trigValue);
+}
+
 /** Takes one byte of a write. True when it started a measurement (see Measure). */
 ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
   if (isOled(d->kind)) {
@@ -498,6 +938,10 @@ ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
     return false;
   }
   if (d->kind == KIND_SAMPLE) return false;  // nothing to write to; acknowledged and ignored
+  if (d->kind == KIND_DS2482) {
+    ds2482Write(d, b);
+    return false;
+  }
   const bool pairs = d->flags & DEV_FLAG_WRITE_PAIRS;
   if (pairs ? !(idx & 1) : idx < d->regAddrBytes) {
     d->ptr = (pairs || idx == 0) ? b : (d->ptr << 8) | b;
@@ -505,13 +949,17 @@ ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
   }
   const uint32_t p = regmapIndex(d);
   const uint8_t m = d->wmask[p];
-  d->mem[p] = (d->mem[p] & ~m) | (b & m);
+  const uint8_t before = d->mem[p];
+  d->mem[p] = (before & ~m) | (b & m);
   if (!pairs && (d->flags & DEV_FLAG_AUTO_INCREMENT)) regmapAdvance(d, p);
   for (uint32_t i = 0; i < d->writeClear.count; i++) {
     const WriteClear& w = d->writeClear.rules[i];
     if (p == w.reg && (d->mem[p] & w.mask)) d->mem[w.target] &= (uint8_t)~w.targetMask;
   }
   const Measure& ms = d->measure;
+  // A driver that does not wait: the trigger register is written, with something else than "stop" in the trigger
+  // bits, while a single measurement is running. Counted for the PC; what the write does is not changed by it.
+  if (ms.enabled && !ms.repeat && p == ms.trigReg && (d->mem[p] & ms.trigMask) && measuring(d, before)) d->measOverlaps = d->measOverlaps + 1;
   if (!ms.enabled || p != ms.trigReg || (d->mem[p] & ms.trigMask) != ms.trigValue) return false;
   if (ms.clearAtStart) d->mem[ms.clearReg] &= (uint8_t)~ms.clearMask;
   return true;
@@ -519,6 +967,7 @@ ENGINE_INLINE bool modelWrite(Device* d, uint32_t idx, uint8_t b) {
 
 /** True when the next byte the master reads is going to change `mem` (so the sequence lock must be taken). */
 ENGINE_INLINE bool modelReadTouchesMem(const Device* d) {
+  if (d->kind == KIND_DS2482) return true;  // conversions that ended, 1WB and LL in the status
   if (d->kind != KIND_REGMAP || !d->readClear.count) return false;
   const uint32_t p = regmapIndex(d);
   for (uint32_t i = 0; i < d->readClear.count; i++) {
@@ -551,6 +1000,7 @@ ENGINE_INLINE uint8_t modelRead(Device* d) {
     return (d->mem[d->oledState + S_DISPLAY_ON] ? 0x00 : 0x40) | id;
   }
   if (d->kind == KIND_PCF8574) return d->mem[PCF8574_LATCH] & d->mem[PCF8574_INPUTS];  // the pins, sampled for every byte
+  if (d->kind == KIND_DS2482) return ds2482Read(d);
   if (d->kind == KIND_SAMPLE) {
     const uint32_t i = d->ptr++;
     if (SAMPLE_DATA + i >= d->memSize) return 0xFF;

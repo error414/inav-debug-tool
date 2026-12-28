@@ -7,7 +7,7 @@ A desktop toolbox for debugging INAV. On startup you pick a mode:
 - **Debug log** – a standalone view of the firmware log (`MSP_DEBUGMSG`) with a single connection to the flight controller,
   an equivalent of `dbg-tool`.
 - **Device simulator** – simulates a peripheral connected to the flight controller: an **ADS-B receiver** on a UART,
-  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280, BMP388, BMP085 or BMP180 barometer, an IST8310, IST8308, MAG3110, QMC5883L or AK8963 (the one inside an MPU-9250) compass, an MS4525DO airspeed sensor, a VL53L0X or VL53L1X laser rangefinder, an LM75 temperature sensor, a TeraRanger Evo rangefinder, a GY-US42 sonar) through an ESP32 bridge.
+  or **I2C devices** (an SSD1306, SH1106 or SH1107 display, a PCF8574 I/O expander, a BMP280, BMP388, BMP085 or BMP180 barometer, an IST8310, IST8308, MAG3110, QMC5883L or AK8963 (the one inside an MPU-9250) compass, an MS4525DO airspeed sensor, a VL53L0X or VL53L1X laser rangefinder, an LM75 temperature sensor, a TeraRanger Evo rangefinder, a GY-US42 sonar, a DS2482-100 or DS2482-800 1-Wire master with DS18B20 thermometers behind it) through an ESP32 bridge.
 
 ```
 INAV Configurator  ──TCP/UDP──►  MSP pass-through  ──COM port──►  Flight controller
@@ -217,7 +217,13 @@ the reset. The app follows the flight controller with a delay of about 50 ms: a 
 after BIT was changed – INAV's first one, which sets 16 bits and starts in the same write – ends in the scale of
 before, and the app then puts that result into the data registers in the scale that was asked for. INAV drives the
 part with `mag_hardware = AK8963`: device id 0x48, the fuse ROM, then for every sample `ST1`, the six data bytes with
-`ST2` when DRDY is set, and `CNTL1 = 0x11` for the next one. Its other driver, `mag_hardware = MPU9250`, reaches the
+`ST2` when DRDY is set, and `CNTL1 = 0x11` for the next one. To catch a driver that does not wait, the bridge
+(firmware 0.19) tells whether a measurement is running and counts every write of `CNTL1` with a mode other than
+power-down that arrives while a single measurement is still running: "measuring" and "triggers while measuring" in the
+status line of the device and on its card, `measuring` and `measurement_triggers_while_measuring` in `i2c_status`. A
+correct driver keeps the count at 0. The same goes for every sensor whose measurement the master starts. What such a
+write does is unchanged: the same mode starts the measurement again, another one calls it off. The 100 µs the
+datasheet asks for after power-down are not checked. Its other driver, `mag_hardware = MPU9250`, reaches the
 compass through the I2C master of an MPU-9250 on SPI and cannot be served by an I2C bridge. The registers, scales,
 range and times are written from memory of the AK8963 datasheet and of the open-source drivers, not checked against
 the document; the fuse ROM registers read the same in every mode, which the datasheet does not promise. Not
@@ -340,6 +346,33 @@ which also gives the 65 ms of a measurement and the range; no code of INAV was u
 above, a read before the first command returns 0, other command bytes are acknowledged and answered with 0. Not
 simulated: the time of a measurement – a read gives the current distance at once, also without a new command –, and
 the serial and pulse modes of the module.
+
+**DS2482-100 and DS2482-800 1-Wire masters** (addresses 0x18-0x1B and 0x18-0x1F): Maxim I2C to 1-Wire bridges with
+one and with eight 1-Wire lines; the two differ in nothing else. The 1-Wire devices are put on the lines in the middle
+of the window: a **DS18B20** thermometer with its line, serial number (the 64-bit ROM code is the family code 0x28,
+the serial number and their CRC), temperature, parasite power and a switch that takes it off the line; a line can
+also be shorted to ground. The temperature can follow a function in time (a sine wave between two values), like the
+conditions of the other sensors. The DS2482-100 takes one 1-Wire device, the DS2482-800 up to 16 on its eight lines. The flight controller sees the part of the datasheet: device
+reset, set read pointer, write configuration (accepted only with the upper nibble the complement of the lower one),
+channel select with its two sets of codes (DS2482-800), 1-Wire reset with presence and short detect, single bit,
+write byte, read byte and triplet; the 1WB bit stays set for the time the 1-Wire line needs (a reset 1184 µs, a time
+slot 69.3 µs; 146 µs and 10.5 µs at overdrive speed); a command or code the part does not know and a 1-Wire command
+during 1WB are not acknowledged. Behind it the thermometers answer slot by slot: search ROM and alarm search (several
+devices on a line pull it low together, so a search finds exactly them), read, match and skip ROM, Convert T
+(93.75 to 750 ms by resolution, read slots say 0 until it is done), read / write / copy scratchpad with its CRC,
+recall, read power supply; 85 °C after power-on, TH / TL alarm after each conversion.
+All of this runs in the bridge (firmware 0.19): a ROM search depends bit by bit on the answer before, which the app,
+50 ms behind, could not give. The app describes the 1-Wire devices to the bridge and keeps the result of their next
+conversion up to date. What makes a thermometer a DS18B20 is a table in `src/shared/oneWire.ts` (family code,
+scratchpad after power-on, result and time of a conversion, the bits of the configuration register): another
+thermometer with a scratchpad (DS18S20, DS1822, MAX31820 ...) is one more entry there and needs no new firmware.
+Sources: the datasheets DS2482-100 (19-4930 Rev 10), DS2482-800 (19-4932 Rev 5) and DS18B20; no driver code was used.
+Assumed: a conversion takes its maximum time; a new DS18B20 holds TH = 75 °C, TL = 70 °C and reads 0xFF, 0x0C, 0x10 in
+the reserved bytes 5-7; a result is cut to the resolution, not rounded; the resolution counts for conversions started
+50 ms or more after it was written. Not simulated: the active and the strong pullup have no effect on the line (the
+SPU bit sets and clears itself as described), so a parasite powered thermometer converts without it; the devices
+answer at whatever speed the master uses (no Overdrive ROM commands); the line level (LL) is high unless the line is
+shorted; the sleep mode of the DS2482-101.
 
 **Bus log** lists every transaction the bridge sees, including addresses nobody answers – useful for finding out
 what the flight controller is looking for.

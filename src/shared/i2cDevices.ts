@@ -13,6 +13,8 @@ import { describeVl53l0x, VL53L0X_MAX_RANGE_MM, VL53L0X_MEASURE, VL53L0X_MEM_SIZ
 import { describeVl53l1x, VL53L1X_MAX_RANGE_MM, VL53L1X_MEASURE, VL53L1X_MEM_SIZE, VL53L1X_REGISTERS, VL53L1X_WRITE_CLEAR, vl53l1xBehaviour, vl53l1xPeriodUs } from './vl53l1x'
 import { describeLm75, LM75_MEM_SIZE, LM75_REGISTER_BYTES, LM75_REGISTERS, lm75Behaviour } from './lm75'
 import { describeEvo, EVO_ADDRESS, EVO_MAX_RANGE_MM, EVO_MEM_SIZE, EVO_REGISTER_BYTES, EVO_REGISTERS, evoBehaviour } from './terarangerEvo'
+import { DS2482_MEM_SIZE, describeDs2482, ds2482Behaviour } from './ds2482'
+import { MAX_ONE_WIRE_DEVICES, oneWireType, validateOneWire, type OneWireDeviceConfig, type OneWireType } from './oneWire'
 import type { FcLinkConfig } from './types'
 
 /** `rw`, `ro`, or a mask of the bits the I2C master may change. */
@@ -51,7 +53,7 @@ export interface I2cParamDef {
  * definition (memory size, registers, timing); other kinds have their behaviour built into the bridge firmware.
  */
 /** What a device is for; the lists of device types are divided by it. */
-export type I2cDeviceGroup = 'display' | 'baro' | 'mag' | 'airspeed' | 'rangefinder' | 'temperature' | 'io'
+export type I2cDeviceGroup = 'display' | 'baro' | 'mag' | 'airspeed' | 'rangefinder' | 'temperature' | 'io' | 'onewire'
 
 /** The groups in the order they are listed in. */
 export const I2C_DEVICE_GROUPS: { id: I2cDeviceGroup; label: string }[] = [
@@ -61,7 +63,8 @@ export const I2C_DEVICE_GROUPS: { id: I2cDeviceGroup; label: string }[] = [
   { id: 'airspeed', label: 'Airspeed sensors' },
   { id: 'rangefinder', label: 'Rangefinders' },
   { id: 'temperature', label: 'Temperature sensors' },
-  { id: 'io', label: 'I/O expanders' }
+  { id: 'io', label: 'I/O expanders' },
+  { id: 'onewire', label: '1-Wire masters' }
 ]
 
 export interface I2cDeviceType {
@@ -106,11 +109,13 @@ export interface I2cDeviceType {
    * current memory, the memory writes that bring the device where the real part would be. Must return nothing once
    * the memory is consistent. Each write is applied in one piece between two bus transactions.
    */
-  behaviour?: (params: Record<string, number>, memory: Uint8Array) => I2cMemoryWrite[]
+  behaviour?: (params: Record<string, number>, memory: Uint8Array, device?: I2cDeviceConfig) => I2cMemoryWrite[]
   /** Summary of the device state for the UI. */
   describe?: (memory: Uint8Array) => [string, string][]
   /** A display controller: the layout of its display RAM and of the panel it drives. */
   oled?: OledGeometry
+  /** A 1-Wire master: the number of 1-Wire lines it has. The devices on them are in the device configuration. */
+  oneWire?: { channels: number; maxDevices: number }
 }
 
 /** How often a fault happens: at random, `count` times out of `of`. */
@@ -140,6 +145,10 @@ export interface I2cDeviceConfig {
   /** Conditions that change in time by themselves, by parameter key; the others keep the value in `params`. */
   generators?: Record<string, I2cParamGenerator>
   faults?: I2cFaults
+  /** Behind a 1-Wire master: the 1-Wire devices on its lines. */
+  oneWire?: OneWireDeviceConfig[]
+  /** Behind a 1-Wire master: its lines that are shorted to ground, bit n for IOn. */
+  oneWireShorted?: number
 }
 
 /** How a condition changes in time. The app computes the value and keeps the device memory up to date. */
@@ -166,12 +175,13 @@ export const validGenerator = (p: I2cParamDef, g: I2cParamGenerator): boolean =>
   [g.min, g.max, g.periodS].every(Number.isFinite) && g.min >= p.min && g.max <= p.max && g.min <= g.max && g.periodS >= MIN_GENERATOR_PERIOD_S && g.periodS <= MAX_GENERATOR_PERIOD_S
 
 /** The function that drives a condition, or null when it simply has the value the user set. */
-export function paramGenerator(p: I2cParamDef, device: I2cDeviceConfig): I2cParamGenerator | null {
+export function paramGenerator(p: I2cParamDef, device: { generators?: Record<string, I2cParamGenerator> }): I2cParamGenerator | null {
   const g = device.generators?.[p.key]
   return g && g.fn === 'sine' && validGenerator(p, g) ? g : null
 }
 
-export const hasGenerators = (type: I2cDeviceType, device: I2cDeviceConfig): boolean => (type.params ?? []).some((p) => paramGenerator(p, device) !== null)
+export const hasGenerators = (type: I2cDeviceType, device: I2cDeviceConfig): boolean =>
+  (type.params ?? []).some((p) => paramGenerator(p, device) !== null) || (device.oneWire ?? []).some((o) => (oneWireType(o.type)?.params ?? []).some((p) => paramGenerator(p, o) !== null))
 
 /** A sensible wave to start from: around the current value, a tenth of the range either way, every 2 seconds. */
 export function defaultGenerator(p: I2cParamDef, value: number): I2cParamGenerator {
@@ -338,6 +348,46 @@ export const I2C_DEVICE_TYPES: I2cDeviceType[] = [
     registers: [],
     // No clock stretching, no busy time: the port follows the acknowledge of the written byte within 4 us.
     timing: { ...NO_DELAYS }
+  },
+  {
+    id: 'ds2482_100',
+    group: 'onewire',
+    name: 'DS2482-100 1-Wire master',
+    description:
+      'Maxim I2C to 1-Wire bridge with one 1-Wire line; AD1 and AD0 select the address. Put a 1-Wire thermometer on its line here (the simulated part takes one): the flight controller resets the line, searches for their ROM codes and reads them through the commands of the part. The bridge firmware answers every 1-Wire time slot itself, with the timing of the datasheet (bridge firmware 0.19).',
+    icon: 'account_tree',
+    kind: I2cKind.DS2482,
+    addresses: [0x18, 0x19, 0x1a, 0x1b],
+    memSize: DS2482_MEM_SIZE,
+    regAddrBytes: 0,
+    autoIncrement: false,
+    defaultAccess: 'rw',
+    registers: [],
+    // The part never stretches the clock; what takes time is the 1-Wire line, and that shows as the 1WB status bit.
+    timing: { ...NO_DELAYS },
+    oneWire: { channels: 1, maxDevices: 1 },
+    behaviour: (_params, memory, device) => ds2482Behaviour(1, memory, device, (t, o) => oneWireParamsAt(t, o, Date.now())),
+    describe: describeDs2482
+  },
+  {
+    id: 'ds2482_800',
+    group: 'onewire',
+    name: 'DS2482-800 1-Wire master',
+    description:
+      'Maxim I2C to 1-Wire bridge with eight 1-Wire lines (IO0-IO7), one selected at a time; AD2-AD0 select the address. Put 1-Wire thermometers on its lines here: the flight controller resets the line, searches for their ROM codes and reads them through the commands of the part. The bridge firmware answers every 1-Wire time slot itself, with the timing of the datasheet (bridge firmware 0.19).',
+    icon: 'account_tree',
+    kind: I2cKind.DS2482,
+    addresses: [0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f],
+    memSize: DS2482_MEM_SIZE,
+    regAddrBytes: 0,
+    autoIncrement: false,
+    defaultAccess: 'rw',
+    registers: [],
+    // The part never stretches the clock; what takes time is the 1-Wire line, and that shows as the 1WB status bit.
+    timing: { ...NO_DELAYS },
+    oneWire: { channels: 8, maxDevices: MAX_ONE_WIRE_DEVICES },
+    behaviour: (_params, memory, device) => ds2482Behaviour(8, memory, device, (t, o) => oneWireParamsAt(t, o, Date.now())),
+    describe: describeDs2482
   },
   {
     id: 'bmp280',
@@ -771,6 +821,10 @@ export function deviceParamsAt(type: I2cDeviceType, device: I2cDeviceConfig, tim
   return out
 }
 
+/** The conditions of a 1-Wire device at a moment in time: the set values, or what their functions give then. */
+export const oneWireParamsAt = (type: OneWireType, device: OneWireDeviceConfig, timeMs: number): Record<string, number> =>
+  deviceParamsAt({ params: type.params } as I2cDeviceType, { params: device.params, generators: device.generators } as I2cDeviceConfig, timeMs)
+
 let nextDeviceId = 1
 export function newI2cDevice(type: I2cDeviceType, taken: number[]): I2cDeviceConfig {
   const address = type.addresses.find((a) => !taken.includes(a)) ?? type.addresses[0]
@@ -787,6 +841,9 @@ export function validateDevices(devices: I2cDeviceConfig[]): string | null {
     if (!Number.isInteger(d.address) || d.address < 0x08 || d.address > 0x77) return `${hexAddress(d.address)} is not a usable 7-bit I2C address (0x08-0x77)`
     if (seen.has(d.address)) return `Two devices share the address ${hexAddress(d.address)}`
     seen.add(d.address)
+    const master = deviceType(d.type)?.oneWire
+    const problem = master ? validateOneWire(d.oneWire ?? [], master.channels, master.maxDevices) : d.oneWire?.length ? `${deviceType(d.type)!.name} is not a 1-Wire master` : null
+    if (problem) return `${hexAddress(d.address)}: ${problem}`
   }
   return null
 }

@@ -34,6 +34,7 @@ import { Button, cx, FilterChip, Icon, IconButton, Menu, Segmented, SelectField,
 import { usePersistentState } from '../store/hooks'
 import { Pcf8574Port, Pcf8574StateList } from './Pcf8574View'
 import { DeviceConditions, RegisterTable } from './RegmapView'
+import { OneWireBus, OneWireStateList } from './OneWireView'
 import { Ssd1306Display, Ssd1306StateList, type OledColour } from './Ssd1306View'
 
 interface LinkSettings {
@@ -580,7 +581,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                   x: r.left,
                   y: r.bottom + 4,
                   onClose: () => setMenu(null),
-                  items: deviceTypesByGroup().flatMap((g) => [{ header: g.label }, ...g.types.map((t) => ({ label: t.name, icon: t.icon, onClick: () => addDevice(t) }))])
+                  items: deviceTypesByGroup().map((g) => ({ label: g.label, icon: g.types[0].icon, submenu: g.types.map((t) => ({ label: t.name, icon: t.icon, onClick: () => addDevice(t) })) }))
                 })
               }}
             >
@@ -597,7 +598,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                   <div className="ac-text">
                     <div className="label-large">{type?.name ?? d.type}</div>
                     <div className="body-small muted mono">address {hexAddress(d.address)}</div>
-                    <div className="body-small muted">{live ? `${live.transactions} transactions${live.busyNacks ? ` · ${live.busyNacks} refused while busy` : ''}${live.faultNacks ? ` · ${live.faultNacks} not answered (fault)` : ''}` : running ? 'not on the bus yet' : 'simulator stopped'}</div>
+                    <div className="body-small muted">{live ? `${live.transactions} transactions${live.busyNacks ? ` · ${live.busyNacks} refused while busy` : ''}${live.faultNacks ? ` · ${live.faultNacks} not answered (fault)` : ''}${live.measureOverlaps ? ` · ${live.measureOverlaps} measurement triggers while measuring` : ''}` : running ? 'not on the bus yet' : 'simulator stopped'}</div>
                   </div>
                   <span onClick={(e) => e.stopPropagation()} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
                     <Switch checked={d.online} onChange={(online) => updateDevice({ ...d, online })} title={d.online ? 'Answers on the bus' : 'Unplugged: the address is not acknowledged'} />
@@ -658,6 +659,7 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                   note={conditionsNote(selected, status.ready)}
                 />
               )}
+              {selectedType.oneWire && <OneWireBus key={selected.id} device={selected} type={selectedType} memory={selectedMemory} onChange={updateDevice} onMenu={(m) => setMenu({ ...m, onClose: () => setMenu(null) })} live={status.ready} />}
               {selected.type === 'pcf8574' && <Pcf8574Port memory={selectedMemory} onInputs={(inputs) => void setPcfInputs(selected.id, inputs)} />}
               <div className="statusline body-small mono">
                 {selectedStatus ? (
@@ -666,6 +668,17 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                     <span>{selectedStatus.transactions} transactions</span>
                     <span>{selectedStatus.bytesWritten} bytes written</span>
                     <span>{selectedStatus.bytesRead} bytes read</span>
+                    {selectedType.measure && bridge && bridge.firmwareMinor >= 19 && (
+                      <>
+                        <span title="A measurement the flight controller started is running right now">{selectedStatus.measuring ? 'measuring' : 'not measuring'}</span>
+                        <span
+                          className={selectedStatus.measureOverlaps ? 'error-text' : undefined}
+                          title="Writes that asked for a measurement while a single measurement was still running. A driver that waits for its results keeps this at 0."
+                        >
+                          {selectedStatus.measureOverlaps} triggers while measuring
+                        </span>
+                      </>
+                    )}
                     <span className="grow" />
                     <span title="Generation of the device memory: changes with every transaction that writes it">memory #{selectedStatus.seq >>> 1}</span>
                   </>
@@ -778,6 +791,11 @@ export function I2cSimulator({ themeButton, onBack }: Props): ReactNode {
                 <div className="section">
                   <h3>Port</h3>
                   <Pcf8574StateList state={pcfState} />
+                </div>
+              ) : selected && selectedType?.oneWire && selectedMemory ? (
+                <div className="section">
+                  <h3>1-Wire devices</h3>
+                  <OneWireStateList memory={selectedMemory} device={selected} />
                 </div>
               ) : selectedType && selectedMemory && selectedType.registers.length > 0 ? (
                 <div className="section">

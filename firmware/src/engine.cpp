@@ -474,6 +474,7 @@ ENGINE_FN void Engine::transaction() {
           dirty = true;
           d->seq.store(d->seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         }
+        if (d->kind == KIND_DS2482) d->owNow = time64();
         const uint8_t v = modelRead(d);
         bool acked = false;
         e = sendByte(v, d->timing.readStretch, d->timing.sdaDelay, acked, pending);
@@ -495,7 +496,21 @@ ENGINE_FN void Engine::transaction() {
         uint8_t b = 0;
         e = recvByte(b);
         if (e != EV_BYTE) break;
-        ackBegin(d->timing.sdaDelay);
+        if (d->kind == KIND_DS2482) {
+          // The one kind that refuses bytes (a command while the 1-Wire line is busy, a code it does not know).
+          // The clock is held while that is decided, as in ackBegin(); a byte it refuses gets its ninth clock
+          // with SDA left high, and the rest of the write is none of its business.
+          hal::sclLow();
+          d->owNow = time64();
+          if (!ds2482Accepts(d, b)) {
+            trace((uint32_t)TR_WRITE << 24 | b);
+            e = ackEnd(0, false);
+            if (e == EV_BYTE) e = waitStartStop();
+            break;
+          }
+          spin(d->timing.sdaDelay);
+          hal::sdaLow();
+        } else ackBegin(d->timing.sdaDelay);
         if (modelWriteTouchesMem(d, idx)) {
           if (!dirty) {
             dirty = true;

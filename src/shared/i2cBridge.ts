@@ -62,7 +62,7 @@ export const statusText = (status: number): string => STATUS_TEXT[status] ?? `st
 
 /** SAMPLE (firmware 0.4): a sensor without registers, every read returns its latest sample. */
 /** SH1106 and SH1107: bridge firmware 0.11. */
-export const I2cKind = { REGMAP: 0, SSD1306: 1, PCF8574: 2, SAMPLE: 3, SH1106: 4, SH1107: 5 } as const
+export const I2cKind = { REGMAP: 0, SSD1306: 1, PCF8574: 2, SAMPLE: 3, SH1106: 4, SH1107: 5, DS2482: 6 } as const
 /** Faults a device shows on purpose (firmware 0.5). NO_ANSWER: the address is not acknowledged. */
 export const I2cFault = { NO_ANSWER: 0 } as const
 export const MAX_FAULT_OF = 0xffff
@@ -121,6 +121,14 @@ export interface BridgeDeviceStats {
   busyNacks: number
   /** Addresses not acknowledged because of a simulated fault. Always 0 before firmware 0.5. */
   faultNacks: number
+  /**
+   * Writes of the master that asked for a measurement while a single measurement was running: the register that
+   * starts one written with something else than "stop". A driver that waits for its results keeps this at 0.
+   * Always 0 before firmware 0.19.
+   */
+  measureOverlaps: number
+  /** A measurement started by the master is running right now. Always false before firmware 0.19. */
+  measuring: boolean
 }
 
 export interface BridgeStats {
@@ -492,7 +500,7 @@ export function decodeStats(data: Uint8Array): BridgeStats {
   if (data.length < 22) throw new Error('GET_STATS response is too short')
   const v = view(data)
   const devices: BridgeDeviceStats[] = []
-  // Newer firmware appends counters to the record of a device: 22 bytes before 0.5, 26 since.
+  // Newer firmware appends counters to the record of a device: 22 bytes before 0.5, 26 up to 0.18, 31 since.
   const size = data[21] ? Math.max(22, Math.floor((data.length - 22) / data[21])) : 22
   for (let i = 0, at = 22; i < data[21] && at + size <= data.length; i++, at += size) {
     devices.push({
@@ -503,7 +511,9 @@ export function decodeStats(data: Uint8Array): BridgeStats {
       bytesWritten: v.getUint32(at + 10, true),
       bytesRead: v.getUint32(at + 14, true),
       busyNacks: v.getUint32(at + 18, true),
-      faultNacks: size >= 26 ? v.getUint32(at + 22, true) : 0
+      faultNacks: size >= 26 ? v.getUint32(at + 22, true) : 0,
+      measureOverlaps: size >= 31 ? v.getUint32(at + 26, true) : 0,
+      measuring: size >= 31 && data[at + 30] !== 0
     })
   }
   return {

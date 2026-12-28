@@ -2,6 +2,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { BRIDGE_DEFAULT_BAUD, I2C_HOLD_LINES, MAX_DELAY_US, MAX_FAULT_OF, MAX_SDA_DELAY_NS, type BridgeHold, type I2cTiming } from '@shared/i2cBridge'
 import { deviceFaults, deviceType, deviceTypesByGroup, hexAddress, I2C_DEVICE_TYPES, newI2cDevice, validFaultRate, type I2cDeviceConfig, type I2cDeviceType, type I2cSimSettings } from '@shared/i2cDevices'
+import { decodeDs2482 } from '@shared/ds2482'
+import { ONE_WIRE_TYPES, newOneWireDevice, oneWireParams, oneWireType, owRom, owRomText, validSerial, type OneWireDeviceConfig } from '@shared/oneWire'
 import type { I2cSimulator } from './i2cSim'
 
 /**
@@ -37,6 +39,18 @@ export interface DeviceArgs {
   timing?: Record<string, number>
   params?: Record<string, number>
   no_answer?: { count: number; of: number }
+  one_wire?: OneWireArg[]
+  one_wire_shorted?: number[]
+}
+
+/** A 1-Wire device on a line of a 1-Wire master. */
+export interface OneWireArg {
+  type?: string
+  channel?: number
+  serial?: string
+  connected?: boolean
+  parasite?: boolean
+  params?: Record<string, number>
 }
 
 const hex = (bytes: ArrayLike<number>): string => Array.from(bytes, (b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ')
@@ -73,7 +87,14 @@ export class I2cRemote {
       description: t.description,
       addresses: t.addresses.map(hexAddress),
       default_timing: timingOut(t.timing),
-      params: (t.params ?? []).map((p) => ({ key: p.key, label: p.label, unit: p.unit, min: p.min, max: p.max, initial: p.initial }))
+      params: (t.params ?? []).map((p) => ({ key: p.key, label: p.label, unit: p.unit, min: p.min, max: p.max, initial: p.initial })),
+      ...(t.oneWire
+        ? {
+            one_wire_lines: t.oneWire.channels,
+            one_wire_max_devices: t.oneWire.maxDevices,
+            one_wire_device_types: ONE_WIRE_TYPES.map((o) => ({ type: o.id, name: o.name, description: o.description, family_code: `0x${o.family.toString(16).toUpperCase()}`, params: o.params.map((p) => ({ key: p.key, label: p.label, unit: p.unit, min: p.min, max: p.max, initial: p.initial })) }))
+          }
+        : {})
     }))
   }
 
@@ -103,8 +124,9 @@ export class I2cRemote {
           params: d.params ?? {},
           ...(d.generators && Object.keys(d.generators).length ? { generators: d.generators } : {}),
           no_answer: deviceFaults(d).noAnswer,
+          ...(deviceType(d.type)?.oneWire ? { one_wire: this.oneWireOut(d), one_wire_shorted: Array.from({ length: 8 }, (_, n) => n).filter((n) => (d.oneWireShorted ?? 0) & (1 << n)) } : {}),
           on_the_bus: !!stats,
-          stats: stats ? { transactions: stats.transactions, bytes_written: stats.bytesWritten, bytes_read: stats.bytesRead, busy_nacks: stats.busyNacks, fault_nacks: stats.faultNacks, memory_generation: stats.seq } : null
+          stats: stats ? { transactions: stats.transactions, bytes_written: stats.bytesWritten, bytes_read: stats.bytesRead, busy_nacks: stats.busyNacks, fault_nacks: stats.faultNacks, measuring: stats.measuring, measurement_triggers_while_measuring: stats.measureOverlaps, memory_generation: stats.seq } : null
         }
       })
     }
@@ -146,6 +168,63 @@ export class I2cRemote {
     return found
   }
 
+  /** The 1-Wire devices of a master, with what they hold in the bridge right now. */
+  private oneWireOut(d: I2cDeviceConfig): unknown[] {
+    const memory = this.i2c.memory().find((m) => m.id === d.id)
+    const state = memory ? decodeDs2482(memory.data) : null
+    return (d.oneWire ?? []).map((o) => {
+      const type = oneWireType(o.type)
+      const rom = type ? owRom(type.family, o.serial) : []
+      const live = state?.slaves.find((s) => s.slot === o.slot && s.rom.every((b, i) => b === rom[i]))
+      return {
+        type: o.type,
+        channel: o.channel,
+        serial: o.serial,
+        rom: owRomText(rom),
+        connected: o.connected,
+        parasite: o.parasite,
+        params: type ? oneWireParams(type, o) : o.params,
+        ...(o.generators && Object.keys(o.generators).length ? { generators: o.generators } : {}),
+        ...(live && type ? { scratchpad: hex(live.scratchpad.slice(0, 8)), scratchpad_temperature: type.temperature(live.scratchpad), converting: live.converting, alarm: live.alarm, conversions: live.conversions } : {})
+      }
+    })
+  }
+
+  /** The 1-Wire devices a tool call asks for. One that is already there (same type and serial number) stays the device it is. */
+  private oneWire(master: I2cDeviceConfig, type: I2cDeviceType, args: OneWireArg[]): OneWireDeviceConfig[] {
+    const channels = type.oneWire!.channels
+    const max = type.oneWire!.maxDevices
+    const room = max === 1 ? `The simulated ${type.name} takes one 1-Wire device` : `A simulated 1-Wire master has room for ${max} devices`
+    if (args.length > max) throw new Error(room)
+    const old = master.oneWire ?? []
+    const kept = args.map((a) => old.find((o) => o.type === (a.type ?? ONE_WIRE_TYPES[0].id) && a.serial !== undefined && o.serial.toUpperCase() === a.serial.toUpperCase()))
+    const out: OneWireDeviceConfig[] = kept.filter((o): o is OneWireDeviceConfig => !!o).map((o) => structuredClone(o))
+    args.forEach((a, i) => {
+      const owType = oneWireType(a.type ?? ONE_WIRE_TYPES[0].id)
+      if (!owType) throw new Error(`Unknown 1-Wire device type "${a.type}". Types: ${ONE_WIRE_TYPES.map((t) => t.id).join(', ')}`)
+      const channel = a.channel ?? kept[i]?.channel ?? 0
+      if (!Number.isInteger(channel) || channel < 0 || channel >= channels) throw new Error(`${type.name} has ${channels === 1 ? 'one 1-Wire line, channel 0' : `the 1-Wire lines 0 to ${channels - 1}`}`)
+      if (a.serial !== undefined && !validSerial(a.serial)) throw new Error(`"${a.serial}" is not a 1-Wire serial number: 48 bits as 12 hex digits`)
+      let device = kept[i] ? out.find((o) => o.id === kept[i]!.id)! : newOneWireDevice(owType, out, channel)
+      if (!device) throw new Error(room)
+      if (!kept[i]) out.push(device)
+      else device = Object.assign(device, { channel })
+      if (a.serial !== undefined) device.serial = a.serial.toUpperCase()
+      if (a.connected !== undefined) device.connected = a.connected
+      if (a.parasite !== undefined) device.parasite = a.parasite
+      for (const [key, value] of Object.entries(a.params ?? {})) {
+        const def = owType.params.find((p) => p.key === key)
+        if (!def) throw new Error(`${owType.name} has no parameter "${key}". Parameters: ${owType.params.map((p) => `${p.key} (${p.min} to ${p.max} ${p.unit})`).join(', ')}`)
+        if (!Number.isFinite(value) || value < def.min || value > def.max) throw new Error(`${key} must be ${def.min} to ${def.max} ${def.unit}`)
+        device.params = { ...device.params, [key]: value }
+        // A fixed value replaces a function that was moving the parameter.
+        if (device.generators) delete device.generators[key]
+      }
+    })
+    if (new Set(out.map((o) => `${o.type}:${o.serial}`)).size !== out.length) throw new Error('Two 1-Wire devices share a serial number')
+    return out
+  }
+
   /** Applies the optional settings of a tool call to a device, checking each against what the type allows. */
   private configure(device: I2cDeviceConfig, type: I2cDeviceType, args: DeviceArgs): I2cDeviceConfig {
     const next = structuredClone(device)
@@ -168,6 +247,14 @@ export class I2cRemote {
     if (args.no_answer) {
       if (!validFaultRate(args.no_answer)) throw new Error(`no_answer: count out of "of", with 0 <= count <= of <= ${MAX_FAULT_OF}; count 0 switches the fault off`)
       next.faults = { ...next.faults, noAnswer: { ...args.no_answer } }
+    }
+    if (args.one_wire !== undefined || args.one_wire_shorted !== undefined) {
+      if (!type.oneWire) throw new Error(`${type.name} is not a 1-Wire master: only ${I2C_DEVICE_TYPES.filter((t) => t.oneWire).map((t) => t.id).join(', ')} take 1-Wire devices`)
+      if (args.one_wire) next.oneWire = this.oneWire(next, type, args.one_wire)
+      if (args.one_wire_shorted) {
+        if (args.one_wire_shorted.some((n) => !Number.isInteger(n) || n < 0 || n >= type.oneWire!.channels)) throw new Error(`one_wire_shorted: line numbers, 0 to ${type.oneWire.channels - 1}`)
+        next.oneWireShorted = args.one_wire_shorted.reduce((mask, n) => mask | (1 << n), 0)
+      }
     }
     return next
   }
@@ -277,6 +364,7 @@ export class I2cRemote {
 export const I2C_INSTRUCTIONS = `I2C device simulator mode (tools i2c_*): an ESP32 "bridge" wired to the I2C bus of the flight controller pretends to be I2C devices (sensors, displays).
 Typical flow: i2c_list_device_types, i2c_connect (serial port of the ESP32, or tcp_port of the PC simulator of the bridge), i2c_add_device,
 then i2c_status for the counters and i2c_get_bus_log for what the flight controller said on the bus (pass last_id back as after_id).
+1-Wire: add a ds2482_100 or ds2482_800 with one_wire (the thermometers on its lines); i2c_status shows what each of them holds.
 Faults to test a driver with: i2c_set_device (clock stretching and busy times in timing, no_answer), i2c_hold_lines (SDA / SCL stuck low between transactions).
 The device list is the one the window of the app shows; changes made here appear there. A serial port can be open in one program only.`
 
@@ -290,12 +378,25 @@ const timingSchema = z
   .record(z.string(), z.number())
   .describe(`Timing fields to change, the others keep their value: ${Object.keys(TIMING_ARGS).join(', ')}. Microseconds, 0 to 10000000 (sda_delay_ns: nanoseconds, up to 100000). addr_stretch_us holds SCL low before the address is acknowledged: a transfer that stops making progress.`)
 const paramsSchema = z.record(z.string(), z.number()).describe('Conditions the device measures, by key from i2c_list_device_types, e.g. {"fieldX": 25.5}')
+const oneWireSchema = z
+  .array(
+    z.object({
+      type: z.string().optional().describe(`1-Wire device type: ${ONE_WIRE_TYPES.map((t) => t.id).join(', ')} (default ${ONE_WIRE_TYPES[0].id})`),
+      channel: z.number().int().optional().describe('The 1-Wire line of the master: 0, or 0-7 on a DS2482-800 (default 0)'),
+      serial: z.string().optional().describe('48-bit serial number as 12 hex digits; the ROM code is family code + serial + CRC. Default: a random one.'),
+      connected: z.boolean().optional().describe('false: off the line (default true)'),
+      parasite: z.boolean().optional().describe('Parasite powered (default false)'),
+      params: z.record(z.string(), z.number()).optional().describe('What it measures, e.g. {"temperature": 23.5}')
+    })
+  )
+  .describe('For a 1-Wire master (ds2482_100, ds2482_800): the complete list of 1-Wire devices on its lines; it replaces the list before. A device given with the serial number it already has stays as it is (scratchpad, EEPROM) and only what is given changes.')
+const oneWireShortedSchema = z.array(z.number().int()).describe('For a 1-Wire master: the lines shorted to ground, e.g. [0]; [] for none')
 const noAnswerSchema = z.object({ count: z.number().int(), of: z.number().int() }).describe('"No answer" fault: the address is not acknowledged at random, count times out of "of". count 0 switches it off, count = of makes it permanent.')
 
 export function registerI2cReadTools(server: McpServer, remote: I2cRemote, guard: Guard): void {
   server.registerTool(
     'i2c_list_device_types',
-    { title: 'I2C device types', description: 'The kinds of I2C device the simulator can put on the bus, group by group (display, baro, mag, airspeed, rangefinder, temperature, io), with their addresses, default timing and the parameters (measured conditions) that can be set.', inputSchema: {}, annotations: { readOnlyHint: true } },
+    { title: 'I2C device types', description: 'The kinds of I2C device the simulator can put on the bus, group by group (display, baro, mag, airspeed, rangefinder, temperature, io, onewire), with their addresses, default timing and the parameters (measured conditions) that can be set.', inputSchema: {}, annotations: { readOnlyHint: true } },
     guard(() => ok(remote.deviceTypes()))
   )
   server.registerTool(
@@ -369,7 +470,9 @@ export function registerI2cWriteTools(server: McpServer, remote: I2cRemote, guar
         online: z.boolean().optional().describe('false: configured but not answering (default true)'),
         timing: timingSchema.optional(),
         params: paramsSchema.optional(),
-        no_answer: noAnswerSchema.optional()
+        no_answer: noAnswerSchema.optional(),
+        one_wire: oneWireSchema.optional(),
+        one_wire_shorted: oneWireShortedSchema.optional()
       }
     },
     guard(async (args: DeviceArgs & { type: string; address?: DeviceRef }) => ok(await remote.addDevice(args)))
@@ -385,7 +488,7 @@ export function registerI2cWriteTools(server: McpServer, remote: I2cRemote, guar
       title: 'Change a simulated I2C device',
       description:
         'Changes a device while it runs: online / offline, timing (clock stretching, busy time), parameters (what it measures) and the rate of the "no answer" fault. Only what is given changes. Offline is the device unplugged from the bus, not switched off: its address is not acknowledged, its registers stay and a measurement goes on (bridge firmware 0.17; older firmware stops the measurement). A timing change waits for the end of the transaction in progress, also one that is being stretched.',
-      inputSchema: { device: deviceRef, online: z.boolean().optional(), timing: timingSchema.optional(), params: paramsSchema.optional(), no_answer: noAnswerSchema.optional() }
+      inputSchema: { device: deviceRef, online: z.boolean().optional(), timing: timingSchema.optional(), params: paramsSchema.optional(), no_answer: noAnswerSchema.optional(), one_wire: oneWireSchema.optional(), one_wire_shorted: oneWireShortedSchema.optional() }
     },
     guard(async (args: DeviceArgs & { device: DeviceRef }) => ok(await remote.setDevice(args)))
   )

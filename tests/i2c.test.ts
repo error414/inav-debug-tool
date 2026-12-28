@@ -30,7 +30,7 @@ import {
   encodeWriteClear,
   type BridgeFrame
 } from '@shared/i2cBridge'
-import { buildResetImage, buildWriteMask, decodePcf8574, defaultGenerator, deviceFaults, deviceParamsAt, deviceType, deviceTypesByGroup, hasGenerators, I2C_DEVICE_GROUPS, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, oledMemSize, oledRamSize, SH1106_GEOMETRY, SH1107_GEOMETRY, SSD1306_GEOMETRY, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_OFFSET, validateDevices, type I2cDeviceType } from '@shared/i2cDevices'
+import { buildResetImage, buildWriteMask, decodePcf8574, defaultGenerator, deviceFaults, deviceParamsAt, deviceType, oneWireParamsAt, deviceTypesByGroup, hasGenerators, I2C_DEVICE_GROUPS, I2C_DEVICE_TYPES, PCF8574_INPUTS, newI2cDevice, nonDefaultRuns, oledMemSize, oledRamSize, SH1106_GEOMETRY, SH1107_GEOMETRY, SSD1306_GEOMETRY, SSD1306_MEM_SIZE, SSD1306_STATE_OFFSET, SSD1306_UNKNOWN_OFFSET, validateDevices, type I2cDeviceConfig, type I2cDeviceType } from '@shared/i2cDevices'
 import { BMP280_NEXT, BMP280_REG, bmp280Behaviour, bmp280Compensate, bmp280MeasureUs, bmp280Raw, decodeBmp280 } from '@shared/bmp280'
 import { BMP085_CMD_TEMPERATURE, BMP085_MEM_SIZE, BMP085_PAGES, BMP085_PRESSURE_PAGE, BMP085_REG, BMP085_TEMPERATURE_PAGE, bmp085Behaviour, bmp085CmdPressure, bmp085Compensate, bmp085ConversionUs, bmp085Raw, decodeBmp085, describeBmp085 } from '@shared/bmp085'
 import { decodeIst8310, IST8310_NEXT, IST8310_REG, ist8310Behaviour, ist8310Raw } from '@shared/ist8310'
@@ -41,6 +41,8 @@ import { decodeMag3110, describeMag3110, MAG3110_NEXT, MAG3110_REG, mag3110Behav
 import { decodeQmc5883l, QMC5883L_NEXT, QMC5883L_REG, qmc5883lBehaviour, qmc5883lPeriodUs, qmc5883lRaw } from '@shared/qmc5883l'
 import { airspeedMs, decodeMs4525, ms4525Behaviour, ms4525PressureRaw, ms4525TemperatureRaw } from '@shared/ms4525'
 import { decodeLm75, lm75Behaviour, lm75Raw, lm75Temperature } from '@shared/lm75'
+import { DS2482, DS2482_MEM_SIZE, OWS, decodeDs2482, describeDs2482, ds2482Behaviour } from '@shared/ds2482'
+import { newOneWireDevice, oneWireType, owCrc8, owRom, owRomText, validateOneWire, type OneWireDeviceConfig } from '@shared/oneWire'
 import { decodeUs42, describeUs42, US42_ANSWER, us42Behaviour, us42DistanceRaw } from '@shared/gyUs42'
 import { decodeEvo, describeEvo, EVO_CMD, EVO_MEM_SIZE, evoAnswer, evoBehaviour, evoCrc8, evoDistanceRaw } from '@shared/terarangerEvo'
 import { decodeOledState, decodeSsd1306State, renderOled, renderSsd1306, SSD1306_HEIGHT, SSD1306_WIDTH } from '@shared/ssd1306'
@@ -107,7 +109,7 @@ describe('bridge framing', () => {
     expect(stats).toMatchObject({ starts: 1234, timeouts: 2, traceOn: true, listenOnly: false })
     data[20] = 2
     expect(decodeStats(data)).toMatchObject({ traceOn: false, listenOnly: true })
-    expect(stats.devices).toEqual([{ address: 0x3c, online: true, seq: 0x01000002, transactions: 0, bytesWritten: 77, bytesRead: 0, busyNacks: 0, faultNacks: 0 }])
+    expect(stats.devices).toEqual([{ address: 0x3c, online: true, seq: 0x01000002, transactions: 0, bytesWritten: 77, bytesRead: 0, busyNacks: 0, faultNacks: 0, measureOverlaps: 0, measuring: false }])
   })
 
   it('decodes the longer device records of firmware 0.5 and describes a fault to it', () => {
@@ -123,6 +125,22 @@ describe('bridge framing', () => {
       [0x0e, 3, 0]
     ])
     expect(Array.from(encodeFault(0x76, I2cFault.NO_ANSWER, 3, 1000))).toEqual([0x76, 0, 3, 0, 0xe8, 0x03])
+  })
+
+  it('decodes the device records of firmware 0.19: measuring, and triggers that came while measuring', () => {
+    const data = new Uint8Array(22 + 2 * 31)
+    const v = new DataView(data.buffer)
+    data[21] = 2
+    data[22] = 0x0c
+    v.setUint32(22 + 22, 9, true)
+    v.setUint32(22 + 26, 4, true)
+    data[22 + 30] = 1
+    data[22 + 31] = 0x76
+    v.setUint32(22 + 31 + 6, 7, true)
+    expect(decodeStats(data).devices.map((d) => [d.address, d.transactions, d.faultNacks, d.measureOverlaps, d.measuring])).toEqual([
+      [0x0c, 0, 9, 4, true],
+      [0x76, 7, 0, 0, false]
+    ])
   })
 })
 
@@ -259,7 +277,8 @@ describe('device definitions', () => {
       ['airspeed', ['ms4525']],
       ['rangefinder', ['vl53l0x', 'vl53l1x', 'teraranger_evo', 'gy_us42']],
       ['temperature', ['lm75']],
-      ['io', ['pcf8574']]
+      ['io', ['pcf8574']],
+      ['onewire', ['ds2482_100', 'ds2482_800']]
     ])
     expect(groups.map((g) => g.id)).toEqual(I2C_DEVICE_GROUPS.map((g) => g.id))
     expect(groups.flatMap((g) => g.types)).toHaveLength(I2C_DEVICE_TYPES.length)
@@ -1743,6 +1762,137 @@ describe('LM75', () => {
   })
 })
 
+describe('DS2482 and 1-Wire', () => {
+  const ds18b20 = oneWireType('ds18b20')!
+  const thermometer = (slot: number, channel: number, serial: string, temperature: number): OneWireDeviceConfig => ({ id: `t${slot}`, type: 'ds18b20', slot, channel, serial, connected: true, parasite: false, params: { temperature } })
+  const master = (oneWire: OneWireDeviceConfig[], oneWireShorted = 0): I2cDeviceConfig => ({ id: 'm', type: 'ds2482_800', address: 0x18, online: true, timing: { ...NO_DELAYS }, oneWire, oneWireShorted })
+  const apply = (mem: Uint8Array, writes: { offset: number; bytes: number[] }[]): void => writes.forEach((w) => mem.set(w.bytes, w.offset))
+
+  it('builds ROM codes with the Maxim CRC', () => {
+    // The example of Maxim application note 27: 02 1C B8 01 00 00 00 has the CRC A2.
+    expect(owCrc8([0x02, 0x1c, 0xb8, 0x01, 0x00, 0x00, 0x00])).toBe(0xa2)
+    expect(owCrc8([0x02, 0x1c, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xa2])).toBe(0)
+    const rom = owRom(0x28, '0000A1B2C3D4')
+    expect(rom.slice(0, 7)).toEqual([0x28, 0xd4, 0xc3, 0xb2, 0xa1, 0x00, 0x00])
+    expect(owCrc8(rom)).toBe(0)
+    expect(owRomText(rom)).toBe(`${rom[7].toString(16).toUpperCase().padStart(2, '0')} 00 00 A1 B2 C3 D4 28`)
+  })
+
+  it('knows the DS18B20: its scratchpad, resolutions and conversion times', () => {
+    expect(ds18b20.family).toBe(0x28)
+    // Power-on: 85 C, TH and TL from the EEPROM, 12 bits.
+    const pad = ds18b20.powerOn(ds18b20.eeprom)
+    expect(pad).toEqual([0x50, 0x05, 0x4b, 0x46, 0x7f, 0xff, 0x0c, 0x10])
+    expect(ds18b20.temperature(pad)).toBe(85)
+    // The table of the datasheet.
+    for (const [t, word] of [[125, 0x07d0], [25.0625, 0x0191], [10.125, 0x00a2], [0.5, 0x0008], [0, 0], [-0.5, 0xfff8], [-10.125, 0xff5e], [-25.0625, 0xfe6f], [-55, 0xfc90]]) {
+      const next = ds18b20.next({ temperature: t }, pad)
+      expect(next.bytes[0] | (next.bytes[1] << 8)).toBe(word)
+      expect(next.convUs).toBe(750000)
+      expect(ds18b20.temperature(next.bytes)).toBe(t)
+    }
+    // Lower resolutions: the bits below read 0 and the conversion is shorter.
+    const at = (config: number): { bytes: number[]; convUs: number } => ds18b20.next({ temperature: 25.0625 }, [0, 0, 0, 0, config])
+    expect([0x1f, 0x3f, 0x5f, 0x7f].map((c) => at(c).convUs)).toEqual([93750, 187500, 375000, 750000])
+    expect([0x1f, 0x3f, 0x5f, 0x7f].map((c) => at(c).bytes[0])).toEqual([0x90, 0x90, 0x90, 0x91])
+    expect(ds18b20.next({ temperature: 500 }, pad).bytes.slice(0, 2)).toEqual([0xd0, 0x07])
+  })
+
+  it('describes the 1-Wire devices to the bridge and then has nothing left to do', () => {
+    const mem = new Uint8Array(DS2482_MEM_SIZE)
+    const config = master([thermometer(0, 0, '0000A1B2C3D4', 21.5), thermometer(2, 3, '0000A1B2C3D5', -10.125)], 0x02)
+    const writes = ds2482Behaviour(8, mem, config)
+    // Records first, the count of them last: the bridge never looks at half a record.
+    expect(writes.at(-1)).toEqual({ offset: DS2482.CHANNELS, bytes: [8, 3, 0x02] })
+    expect(writes.every((w) => w.bytes.length <= 64)).toBe(true)
+    apply(mem, writes)
+    expect(ds2482Behaviour(8, mem, config)).toEqual([])
+    const s = decodeDs2482(mem)
+    expect(s).toMatchObject({ channels: 8, shorted: 2 })
+    expect(s.slaves.map((x) => [x.present, x.channel, x.rom[1]])).toEqual([[true, 0, 0xd4], [false, 0, 0], [true, 3, 0xd5]])
+    expect(s.slaves[0].scratchpad.slice(0, 8)).toEqual([0x50, 0x05, 0x4b, 0x46, 0x7f, 0xff, 0x0c, 0x10])
+    const record = DS2482.SLAVE + 2 * DS2482.SLAVE_SIZE
+    expect(Array.from(mem.subarray(record + OWS.NEXT, record + OWS.NEXT + 8))).toEqual([0x5e, 0xff, 0x0c, 0x10, 3, 0x60, 0x1f, 4])
+    expect(Array.from(mem.subarray(record + OWS.EEPROM_MS, record + OWS.EEPROM_MS + 5))).toEqual([10, 0xb0, 0x71, 0x0b, 0x00])
+
+    // A new temperature: only the result of the next conversion changes.
+    config.oneWire![0].params.temperature = 30
+    expect(ds2482Behaviour(8, mem, config)).toEqual([{ offset: DS2482.SLAVE + OWS.NEXT, bytes: [0xe0, 0x01, 0x0c, 0x10, 3, 0x60, 0x1f, 4] }])
+    apply(mem, ds2482Behaviour(8, mem, config))
+    // The flight controller set 9 bits (and the bridge put that into the scratchpad): shorter conversion, coarser result.
+    mem[DS2482.SLAVE + OWS.PAD + 4] = 0x1f
+    config.oneWire![0].params.temperature = 30.4375
+    // 30.4375 C at 9 bits is 30 C, which is what was there already; 93.75 ms instead of 750.
+    expect(ds2482Behaviour(8, mem, config)).toEqual([{ offset: DS2482.SLAVE + OWS.EEPROM_MS, bytes: [10, 0x36, 0x6e, 0x01, 0x00] }])
+    apply(mem, ds2482Behaviour(8, mem, config))
+
+    // Unplugged, then plugged in again: it starts like after power-on, with what its EEPROM holds.
+    mem.set([0x58, 0x01], DS2482.SLAVE + OWS.PAD)
+    mem.set([0x1e, 0xe2, 0x3f], DS2482.SLAVE + OWS.EEPROM)
+    mem[DS2482.SLAVE + OWS.STATE] = 2
+    config.oneWire![0].connected = false
+    apply(mem, ds2482Behaviour(8, mem, config))
+    expect(decodeDs2482(mem).slaves[0]).toMatchObject({ present: false, alarm: true })
+    expect(mem[DS2482.SLAVE + OWS.PAD]).toBe(0x58)
+    config.oneWire![0].connected = true
+    apply(mem, ds2482Behaviour(8, mem, config))
+    expect(decodeDs2482(mem).slaves[0]).toMatchObject({ present: true, alarm: false, scratchpad: [0x50, 0x05, 0x1e, 0xe2, 0x3f, 0xff, 0x0c, 0x10, 0] })
+    expect(ds2482Behaviour(8, mem, config)).toEqual([])
+
+    // Removed: off the line; the last record gone makes the table shorter.
+    config.oneWire = [config.oneWire![0]]
+    apply(mem, ds2482Behaviour(8, mem, config))
+    expect(mem[DS2482.SLAVES]).toBe(1)
+    expect(mem[record + OWS.FLAGS]).toBe(0)
+    expect(ds2482Behaviour(8, mem, config)).toEqual([])
+    expect(describeDs2482(mem).find(([name]) => name === 'Configuration')?.[1]).toContain('standard speed')
+  })
+
+  it('moves the temperature of a 1-Wire thermometer in time, like the conditions of any sensor', () => {
+    const steady = thermometer(0, 0, '0000A1B2C3D4', 20)
+    const waving: OneWireDeviceConfig = { ...thermometer(1, 0, '0000A1B2C3D5', 20), generators: { temperature: { fn: 'sine', min: 10, max: 30, periodS: 4 } } }
+    const type = deviceType('ds2482_800')!
+    expect(hasGenerators(type, master([steady]))).toBe(false)
+    expect(hasGenerators(type, master([steady, waving]))).toBe(true)
+    // A wave that does not fit the sensor is no wave.
+    expect(hasGenerators(type, master([{ ...waving, generators: { temperature: { fn: 'sine', min: -100, max: 30, periodS: 4 } } }]))).toBe(false)
+    expect([0, 1000, 2000, 3000].map((t) => Number(oneWireParamsAt(ds18b20, waving, t).temperature.toFixed(4)))).toEqual([20, 30, 20, 10])
+    expect(oneWireParamsAt(ds18b20, steady, 1000).temperature).toBe(20)
+    // The bridge gets what the wave gives at the moment the app looks.
+    const mem = new Uint8Array(DS2482_MEM_SIZE)
+    const config = master([steady, waving])
+    apply(mem, ds2482Behaviour(8, mem, config, (t, o) => oneWireParamsAt(t, o, 0)))
+    expect(ds2482Behaviour(8, mem, config, (t, o) => oneWireParamsAt(t, o, 0))).toEqual([])
+    expect(ds2482Behaviour(8, mem, config, (t, o) => oneWireParamsAt(t, o, 1000))).toEqual([{ offset: DS2482.SLAVE + DS2482.SLAVE_SIZE + OWS.NEXT, bytes: [0xe0, 0x01, 0x0c, 0x10, 3, 0x60, 0x1f, 4] }])
+  })
+
+  it('checks the 1-Wire devices of a master', () => {
+    const a = thermometer(0, 0, '0000A1B2C3D4', 20)
+    expect(validateOneWire([a, thermometer(1, 7, '0000A1B2C3D5', 20)], 8)).toBeNull()
+    expect(validateOneWire([a, thermometer(1, 1, '0000A1B2C3D5', 20)], 1)).toMatch(/no line IO1/)
+    expect(validateOneWire([a, thermometer(1, 0, '0000a1b2c3d4', 20)], 1)).toMatch(/share the serial number/)
+    expect(validateOneWire([a, thermometer(0, 0, '0000A1B2C3D5', 20)], 1)).toMatch(/place in the table/)
+    expect(validateOneWire([thermometer(0, 0, 'XYZ', 20)], 1)).toMatch(/not a 1-Wire serial number/)
+    expect(validateDevices([master([a, thermometer(1, 7, '0000A1B2C3D5', 20)])])).toBeNull()
+    expect(validateDevices([{ ...master([thermometer(1, 7, '0000A1B2C3D5', 20)]), type: 'ds2482_100' }])).toMatch(/0x18: .*no line IO7/)
+    expect(validateDevices([{ ...master([a]), type: 'lm75', address: 0x48 }])).toMatch(/not a 1-Wire master/)
+    // The one-line part takes one device, the eight-line part sixteen.
+    expect(validateDevices([{ ...master([a]), type: 'ds2482_100' }])).toBeNull()
+    expect(validateDevices([{ ...master([a, thermometer(1, 0, '0000A1B2C3D5', 20)]), type: 'ds2482_100' }])).toMatch(/takes one 1-Wire device/)
+    expect(deviceType('ds2482_100')!.oneWire!.maxDevices).toBe(1)
+    expect(deviceType('ds2482_800')!.oneWire!.maxDevices).toBe(16)
+    // New devices take the free places and get serial numbers of their own.
+    const list: OneWireDeviceConfig[] = []
+    for (let i = 0; i < 16; i++) list.push(newOneWireDevice(ds18b20, list, 0)!)
+    expect(list.map((d) => d.slot)).toEqual(Array.from({ length: 16 }, (_, i) => i))
+    expect(new Set(list.map((d) => d.serial)).size).toBe(16)
+    expect(newOneWireDevice(ds18b20, list, 0)).toBeNull()
+    expect(validateOneWire(list, 1)).toBeNull()
+    expect(deviceType('ds2482_100')).toMatchObject({ addresses: [0x18, 0x19, 0x1a, 0x1b], oneWire: { channels: 1 }, memSize: DS2482_MEM_SIZE })
+    expect(deviceType('ds2482_800')).toMatchObject({ addresses: [0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f], oneWire: { channels: 8 } })
+  })
+})
+
 describe('GY-US42', () => {
   const sonar = deviceType('gy_us42')!
   const params = { distanceCm: 300, minRangeCm: 20, maxRangeCm: 720 }
@@ -1861,7 +2011,7 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
 
   it('answers HELLO', async () => {
     const info = await client.hello(2000)
-    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.18' })
+    expect(info).toMatchObject({ protocol: 1, chip: 0, maxAtomicWrite: 64, maxMemory: 4096, firmware: '0.19' })
     expect(info.kinds).toBeGreaterThan(I2cKind.SH1107)
   })
 
@@ -2245,7 +2395,8 @@ describe.skipIf(!existsSync(simExe))('bridge firmware (PC build)', () => {
       expect(mag3110MeasureRule(mem)).toEqual(mag.measure)
       // A result is there whole or not at all.
       if (s.x !== 0 || s.y !== 0 || s.z !== 0) expect([s.x, s.y, s.z]).toEqual([150, -300, 450])
-      if (!s.active) continue
+      // The two control registers are written in two transactions: a picture taken between them has only the first.
+      if (!s.active || mem[MAG3110_REG.CTRL_REG2] === 0) continue
       seen.active = true
       // AUTO_MRST_EN reads 0, RAW stays.
       expect([mem[MAG3110_REG.CTRL_REG1], mem[MAG3110_REG.CTRL_REG2], mem[MAG3110_REG.DIE_TEMP]]).toEqual([0x01, 0x20, 31])
@@ -2856,7 +3007,7 @@ describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the
     await remote.addDevice({ type: 'ssd1306' })
     expect(device('0x3C')).toMatchObject({ type: 'ssd1306', on_the_bus: false })
     const connected = (await remote.connect({ tcp_port: port })) as Status
-    expect(connected).toMatchObject({ running: true, ready: true, bridge: { firmware: '0.18', hardware: 'PC simulator of the bridge' } })
+    expect(connected).toMatchObject({ running: true, ready: true, bridge: { firmware: '0.19', hardware: 'PC simulator of the bridge' } })
     const added = (await remote.addDevice({ type: 'qmc5883l', params: { fieldX: 30 } })) as { device: Status['devices'][number] }
     expect(added.device).toMatchObject({ address: '0x0D', type: 'qmc5883l', online: true, params: { fieldX: 30, fieldY: 0 } })
     expect(pushed.at(-1)).toHaveLength(2)
@@ -2917,6 +3068,88 @@ describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the
     await until(() => field() === '3A FF')
     expect(field()).toBe('3A FF')
     await remote.removeDevice({ device: 'ist8308' })
+  }, 60000)
+
+  it('shows that an AK8963 is measuring and counts no trigger while it does, with a driver that waits', async () => {
+    type MeasureStats = { measuring: boolean; measurement_triggers_while_measuring: number; bytes_written: number }
+    const stats = (): MeasureStats | null => device('0x0C')?.stats as unknown as MeasureStats | null
+    await remote.addDevice({ type: 'ak8963', params: { fieldX: 30 } })
+    // The simulated flight controller starts a single measurement (7.2 ms) with every round and writes CNTL1 only
+    // after the one before has ended, like a driver should.
+    let seenMeasuring = false
+    let seenIdle = false
+    await until(() => {
+      const s = stats()
+      if (s?.measuring) seenMeasuring = true
+      else if (s && s.bytes_written >= 2) seenIdle = true
+      return seenMeasuring && seenIdle && s!.bytes_written >= 20
+    }, 30000)
+    expect([seenMeasuring, seenIdle]).toEqual([true, true])
+    expect(stats()!.bytes_written).toBeGreaterThanOrEqual(20)
+    expect(stats()!.measurement_triggers_while_measuring).toBe(0)
+    await remote.removeDevice({ device: 'ak8963' })
+  }, 60000)
+
+  it('puts thermometers behind a DS2482: the flight controller finds them on their lines and reads what was set', async () => {
+    type OneWireOut = { type: string; channel: number; serial: string; rom: string; connected: boolean; scratchpad?: string; scratchpad_temperature?: number; conversions?: number }
+    const oneWire = (): OneWireOut[] => (status().devices.find((d) => d.type.startsWith('ds2482')) as unknown as { one_wire: OneWireOut[] }).one_wire
+    const types = remote.deviceTypes() as { type: string; one_wire_lines?: number; one_wire_device_types?: { type: string }[] }[]
+    expect(types.find((t) => t.type === 'ds2482_800')).toMatchObject({ one_wire_lines: 8, one_wire_max_devices: 16, one_wire_device_types: [{ type: 'ds18b20' }] })
+    expect(types.find((t) => t.type === 'lm75')?.one_wire_lines).toBeUndefined()
+    await expect(remote.addDevice({ type: 'ds2482_100', one_wire: [{ channel: 1 }] })).rejects.toThrow(/one 1-Wire line/)
+    await expect(remote.addDevice({ type: 'ds2482_100', one_wire: [{}, {}] })).rejects.toThrow(/takes one 1-Wire device/)
+    await expect(remote.addDevice({ type: 'lm75', one_wire: [{}] })).rejects.toThrow(/not a 1-Wire master/)
+    await expect(remote.addDevice({ type: 'ds2482_800', one_wire: [{ serial: '12' }] })).rejects.toThrow(/12 hex digits/)
+    await expect(remote.addDevice({ type: 'ds2482_800', one_wire: [{ params: { humidity: 1 } }] })).rejects.toThrow(/no parameter/)
+
+    // Two thermometers on IO0 and one on IO5 of the eight-line part. The simulated flight controller searches
+    // every line, tells what it found to convert once a second and reads the scratchpads.
+    await remote.addDevice({
+      type: 'ds2482_800',
+      one_wire: [
+        { serial: '0000A1B2C3D4', params: { temperature: 21.5 } },
+        { serial: '0000A1B2C3D5', params: { temperature: -10.125 } },
+        { channel: 5, serial: '00000000BEEF', params: { temperature: 99.9375 } }
+      ]
+    })
+    await until(() => simulator.memory().length === status().devices.length)
+    expect(oneWire().map((o) => [o.type, o.channel, o.serial, o.rom.slice(-17)])).toEqual([
+      ['ds18b20', 0, '0000A1B2C3D4', '00 A1 B2 C3 D4 28'],
+      ['ds18b20', 0, '0000A1B2C3D5', '00 A1 B2 C3 D5 28'],
+      ['ds18b20', 5, '00000000BEEF', '00 00 00 BE EF 28']
+    ])
+    await until(() => oneWire().every((o) => (o.conversions ?? 0) >= 1 && o.scratchpad_temperature !== 85))
+    expect(oneWire().map((o) => o.scratchpad_temperature)).toEqual([21.5, -10.125, 99.9375])
+    expect(oneWire()[1].scratchpad).toBe('5E FF 4B 46 7F FF 0C 10')
+    const memory = simulator.memory().find((m) => m.address === 0x18)!
+    expect(decodeDs2482(memory.data)).toMatchObject({ channels: 8, deviceReset: false, activePullup: true, overdrive: false })
+    expect(decodeDs2482(memory.data).resets).toBeGreaterThan(8)
+
+    // A new temperature shows after the next conversion; the device stays the one it was.
+    const conversions = oneWire()[0].conversions!
+    await remote.setDevice({ device: '0x18', one_wire: [{ serial: '0000A1B2C3D4', params: { temperature: 30.25 } }, { serial: '0000A1B2C3D5' }, { serial: '00000000BEEF' }] })
+    await until(() => oneWire()[0].scratchpad_temperature === 30.25)
+    expect(oneWire().map((o) => o.scratchpad_temperature)).toEqual([30.25, -10.125, 99.9375])
+    expect(oneWire()[0].conversions).toBeGreaterThan(conversions)
+    expect(oneWire()[2].channel).toBe(5)
+
+    // A shorted line: nobody on it is asked any more. Taken off the list, a thermometer is gone.
+    const before = oneWire()[2].conversions!
+    await remote.setDevice({ device: '0x18', one_wire_shorted: [5], one_wire: [{ serial: '0000A1B2C3D4' }, { channel: 5, serial: '00000000BEEF' }] })
+    expect((status().devices.find((d) => d.type === 'ds2482_800') as unknown as { one_wire_shorted: number[] }).one_wire_shorted).toEqual([5])
+    expect(oneWire()).toHaveLength(2)
+    await until(() => decodeDs2482(simulator.memory().find((m) => m.address === 0x18)!.data).shorted === 0x20)
+    const settled = oneWire()[0].conversions!
+    await until(() => oneWire()[0].conversions! >= settled + 2)
+    expect(oneWire()[1].conversions! - before).toBeLessThanOrEqual(1)
+    await remote.removeDevice({ device: '0x18' })
+
+    // The one-line part: the flight controller finds out that it has no channel select and uses the only line.
+    await remote.addDevice({ type: 'ds2482_100', one_wire: [{ params: { temperature: 5 } }] })
+    await until(() => simulator.memory().length === status().devices.length && oneWire()[0]?.scratchpad_temperature === 5)
+    expect(oneWire()[0]).toMatchObject({ channel: 0, scratchpad_temperature: 5, connected: true })
+    expect(oneWire()[0].serial).toMatch(/^[0-9A-F]{12}$/)
+    await remote.removeDevice({ device: 'ds2482_100' })
   }, 60000)
 
   it('holds a line, shows what the flight controller did about it and has it in the bus log with times', async () => {
@@ -2998,7 +3231,7 @@ describe.skipIf(!existsSync(simExe))('I2C simulator without the window (what the
       const all = await names(true)
       expect(all.tools).toHaveLength(12)
       expect((await all.call('i2c_list_device_types')) as { type: string; group: string }[]).toContainEqual(expect.objectContaining({ type: 'qmc5883l', group: 'mag' }))
-      expect(await all.call('i2c_status')).toMatchObject({ ready: true, bridge: { firmware: '0.18' } })
+      expect(await all.call('i2c_status')).toMatchObject({ ready: true, bridge: { firmware: '0.19' } })
       // A change through the server reaches the bridge: the field of the compass, then a short hold of the clock.
       expect(await all.call('i2c_set_device', { device: '0x0D', params: { fieldY: 12.5 }, timing: { busy_after_write_us: 100 } })).toMatchObject({ device: { params: { fieldY: 12.5 }, timing: { busy_after_write_us: 100 } } })
       const holds = status().line_hold.holds_begun

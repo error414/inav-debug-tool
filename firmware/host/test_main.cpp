@@ -6,6 +6,7 @@
 #include <thread>
 #include "bridge.h"
 #include "host_link.h"
+#include "ds2482_master.h"
 #include "sim_bus.h"
 
 using namespace bridge;
@@ -685,7 +686,7 @@ static void testBusyBus(uint32_t hz) {
     if (what[i] == QMC_TAKE && (!(r.data[0] & 0x01) || Bytes(r.data.begin() + 1, r.data.end()) != Bytes(field.begin(), field.begin() + 6))) noData++;
   }
   auto transactions = [](const Bytes& stats, uint8_t addr) {
-    for (size_t at = 22; at + 26 <= stats.size(); at += 26)
+    for (size_t at = 22; at + 31 <= stats.size(); at += 31)
       if (stats[at] == addr) return get32(stats, at + 6);
     return 0xFFFFFFFFu;
   };
@@ -1184,6 +1185,283 @@ static void testPcf8574() {
   CHECK(bus.read(0x20, {}, 1).data == Bytes({0x7D}));
 }
 
+/** A driver that starts a measurement while one is running is counted, and the PC can see that one is running. */
+static void testMeasureOverlap() {
+  SECTION("measurement asked for while one is running");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x0C, KIND_REGMAP, 512) == ST_OK);
+  // An AK8963: MODE = 1 in CNTL1 (0x0A) starts a measurement of 7.2 ms, then 7 bytes 0x100 -> 0x03, the mode back
+  // to power-down and DRDY set in ST1 (0x02).
+  Bytes ms = {0x0C};
+  put16(ms, 0x0A);
+  ms.insert(ms.end(), {0x0F, 0x01});
+  put32(ms, 7200);
+  put16(ms, 0x0A);
+  ms.push_back(0x0F);
+  put16(ms, 0x02);
+  ms.push_back(0x01);
+  put16(ms, 0x00);
+  ms.push_back(0x00);
+  put16(ms, 0x03);
+  put16(ms, 0x100);
+  ms.push_back(7);
+  CHECK(request(CMD_DEV_MEASURE, ms).status == ST_OK);
+  const auto overlaps = [] { return get32(request(CMD_GET_STATS).data, 22 + 26); };
+  const auto running = [] { return request(CMD_GET_STATS).data[22 + 30]; };
+  const auto wait = [](uint32_t us) {
+    const uint64_t t = bus.ticks();
+    while (bus.ticks() - t < (uint64_t)us * hal::TICKS_PER_US) std::this_thread::yield();
+  };
+  CHECK(request(CMD_GET_STATS).data.size() == 22 + 31);
+  CHECK(overlaps() == 0 && running() == 0);
+  // The first trigger: a measurement runs. Other registers may be written meanwhile, and the trigger register read.
+  CHECK(bus.write(0x0C, {0x0A, 0x11}).ok);
+  CHECK(overlaps() == 0 && running() == 1);
+  CHECK(bus.write(0x0C, {0x0C, 0x40}).ok && bus.read(0x0C, {0x0A}, 1).data == Bytes({0x11}));
+  CHECK(overlaps() == 0);
+  // The same trigger a millisecond later, and another mode after that: both counted.
+  wait(1000);
+  CHECK(bus.write(0x0C, {0x0A, 0x11}).ok);
+  CHECK(overlaps() == 1 && running() == 1);
+  CHECK(bus.write(0x0C, {0x0A, 0x12}).ok);
+  // That mode is not the one of the rule: the measurement is off, and the trigger after it starts a new one.
+  CHECK(overlaps() == 2 && running() == 0);
+  CHECK(bus.write(0x0C, {0x0A, 0x11}).ok && overlaps() == 2 && running() == 1);
+  // Power-down calls a measurement off, which is allowed; what is started after that is a new one.
+  CHECK(bus.write(0x0C, {0x0A, 0x10}).ok);
+  CHECK(overlaps() == 2 && running() == 0);
+  CHECK(bus.write(0x0C, {0x0A, 0x11}).ok);
+  CHECK(overlaps() == 2 && running() == 1);
+  // Once it has ended (the mode is power-down again, DRDY is set) the next trigger is as it should be.
+  wait(9000);
+  CHECK(bus.read(0x0C, {0x02}, 1).data == Bytes({0x01}) && bus.read(0x0C, {0x0A}, 1).data == Bytes({0x10}));
+  CHECK(running() == 0);
+  CHECK(bus.write(0x0C, {0x0A, 0x11}).ok);
+  CHECK(overlaps() == 2 && running() == 1);
+  wait(9000);
+  CHECK(bus.read(0x0C, {0x02}, 1).data == Bytes({0x01}));
+  // A repeating measurement runs all the time: writes to its register are not counted.
+  ms.push_back(0x02);
+  ms[3] = 0x0F;
+  ms[4] = 0x06;
+  ms[11] = 0x00;
+  CHECK(request(CMD_DEV_MEASURE, ms).status == ST_OK);
+  CHECK(bus.write(0x0C, {0x0A, 0x16}).ok && bus.write(0x0C, {0x0A, 0x16}).ok && overlaps() == 2);
+  CHECK(request(CMD_DEV_REMOVE, {0x0C}).status == ST_OK);
+}
+
+/** A DS2482-800 with three DS18B20-like thermometers, driven the way a 1-Wire driver drives it. */
+static void testDs2482() {
+  SECTION("DS2482 and 1-Wire");
+  CHECK(request(CMD_RESET).status == ST_OK);
+  CHECK(addDevice(0x18, KIND_DS2482, 0) == ST_OK);
+  CHECK(memRead(0x18, 0, 8).data == Bytes({0x18, 0, 0, 0, 0, 1, 0, 0}));
+  CHECK(memRead(0x18, DS2482_MEM - 1, 1).status == ST_OK && memRead(0x18, DS2482_MEM, 1).status != ST_OK);
+
+  // Two thermometers on line 0, one on line 3. A conversion takes 20 ms here and gives 21.5, 22.0 and -10.125 C;
+  // until the first one the scratchpad holds the 85 C of power-on.
+  const ow::Rom roms[3] = {ow::makeRom(0x28, 0x0000A1B2C3D4), ow::makeRom(0x28, 0x0000A1B2C3D5), ow::makeRom(0x28, 0x7F0102030405)};
+  const uint16_t temps[3] = {0x0158, 0x0160, 0xFF5E};
+  auto record = [&](int i, uint8_t channel, uint8_t flags = OWS_FLAG_PRESENT) {
+    Bytes r(OW_SLAVE_SIZE, 0);
+    r[OWS_FLAGS] = flags;
+    r[OWS_CHANNEL] = channel;
+    std::copy(roms[i].begin(), roms[i].end(), r.begin() + OWS_ROM);
+    const Bytes pad = {0x50, 0x05, 0x4B, 0x46, 0x7F, 0xFF, 0x0C, 0x10};
+    std::copy(pad.begin(), pad.end(), r.begin() + OWS_PAD);
+    r[OWS_EEPROM] = 0x4B;      // TH 75 C
+    r[OWS_EEPROM + 1] = 0x46;  // TL 70 C, as a DS18B20 comes from the factory
+    r[OWS_EEPROM + 2] = 0x7F;
+    r[OWS_NEXT] = (uint8_t)temps[i];
+    r[OWS_NEXT + 1] = (uint8_t)(temps[i] >> 8);
+    r[OWS_NEXT + 2] = 0x0C;
+    r[OWS_NEXT + 3] = 0x10;
+    r[OWS_WRITE_LEN] = 3;
+    r[OWS_CFG_MASK] = 0x60;
+    r[OWS_CFG_FIXED] = 0x1F;
+    r[OWS_TEMP_SHIFT] = 4;
+    r[OWS_EEPROM_MS] = 10;
+    r[OWS_CONV_US] = 0x20;  // 20000 us
+    r[OWS_CONV_US + 1] = 0x4E;
+    return r;
+  };
+  CHECK(memWrite(0x18, OW_SLAVE, record(0, 0)) == ST_OK);
+  CHECK(memWrite(0x18, OW_SLAVE + OW_SLAVE_SIZE, record(1, 0)) == ST_OK);
+  CHECK(memWrite(0x18, OW_SLAVE + 2 * OW_SLAVE_SIZE, record(2, 3)) == ST_OK);
+  CHECK(memWrite(0x18, OW_CHANNELS, {8, 3}) == ST_OK);
+
+  ow::Master m;
+  uint8_t st = 0, v = 0;
+  // Device reset: RST set, the line high. Writing the configuration clears RST; the upper nibble must be the
+  // complement of the lower one, anything else is taken without a word and changes nothing.
+  CHECK(m.deviceReset(&st) && st == 0x18);
+  CHECK(m.configure(0x01, &v) && v == 0x01);
+  CHECK(bus.read(0x18, {0xE1, 0xF0}, 1).data == Bytes({0x08}));
+  CHECK(bus.write(0x18, {0xD2, 0x11}).ok);
+  CHECK(bus.read(0x18, {}, 1).data == Bytes({0x01}));
+  // The same register for every byte of a read.
+  CHECK(bus.read(0x18, {}, 3).data == Bytes({0x01, 0x01, 0x01}));
+  // A command code or a pointer code the part does not know is not acknowledged.
+  sim::Result r = bus.write(0x18, {0x55});
+  CHECK(!r.ok && r.nackSegment == 0);
+  CHECK(!bus.write(0x18, {0xE1, 0x00}).ok);
+  CHECK(bus.read(0x18, {}, 1).data == Bytes({0x01}));  // the pointer stays where it was
+  CHECK(bus.write(0x18, {0xE1, 0xD2}).ok && bus.read(0x18, {}, 1).data == Bytes({0xB8}));
+
+  // Channel select: the code read back is another one; a code that is not in the table is not acknowledged.
+  for (uint8_t n = 0; n < 8; n++) CHECK(m.channel(n));
+  CHECK(!bus.write(0x18, {0xC3, 0xF1}).ok && !bus.write(0x18, {0xC3, 0x08}).ok);
+  CHECK(bus.read(0x18, {}, 1).data == Bytes({0x87}));
+  // A DS2482-100 has neither the command nor the register.
+  CHECK(memWrite(0x18, OW_CHANNELS, {1}) == ST_OK);
+  CHECK(!bus.write(0x18, {0xC3, 0xF0}).ok && !bus.write(0x18, {0xE1, 0xD2}).ok);
+  CHECK(memWrite(0x18, OW_CHANNELS, {8}) == ST_OK);
+
+  // The times are measured by a master whose answers lag by a different amount in every run: the limits leave room.
+  // 1-Wire reset: 1WB for tRSTL + tRSTH (1184 us), presence where a device is. While 1WB is set a 1-Wire
+  // command is not acknowledged and does nothing; device reset and set read pointer are taken at any time.
+  bool presence = false;
+  CHECK(m.channel(0) && m.reset(&presence, &st) && presence && st == 0x0A);
+  CHECK(m.busyPolls >= 1);
+  std::printf("  1-Wire reset: busy for %.0f us (%u status polls)\n", us(m.busyTicks), m.busyPolls);
+  CHECK(us(m.busyTicks) > 1100 && us(m.busyTicks) < 1500);
+  CHECK(bus.write(0x18, {0xB4}).ok);
+  CHECK(!bus.write(0x18, {0xB4}).ok && !bus.write(0x18, {0xA5, 0xCC}).ok && !bus.write(0x18, {0x96}).ok && !bus.write(0x18, {0xD2, 0xE1}).ok && !bus.write(0x18, {0xC3, 0xE1}).ok);
+  CHECK(bus.write(0x18, {0xE1, 0xF0}).ok);
+  CHECK(bus.read(0x18, {}, 1).data[0] & 0x01);
+  CHECK(m.deviceReset(&st) && st == 0x18 && m.busyPolls == 0);
+  CHECK(m.configure(0x01));
+  CHECK(m.channel(1) && m.reset(&presence, &st) && !presence && st == 0x08);
+  CHECK(m.channel(3) && m.reset(&presence) && presence);
+  // A shorted line: SD instead of PPD, the level reads low, every slot reads 0.
+  CHECK(memWrite(0x18, OW_SHORTED, {0x08}) == ST_OK);
+  CHECK(m.reset(&presence, &st) && !presence && st == 0x04);
+  CHECK(m.readByte(v) && v == 0x00);
+  CHECK(memWrite(0x18, OW_SHORTED, {0x00}) == ST_OK);
+  CHECK(m.reset(&presence, &st) && presence && st == 0x0A);
+
+  // A byte takes eight slots (8 x 69.3 us), a triplet three, a single bit one.
+  CHECK(m.writeByte(0x33));
+  std::printf("  1-Wire byte: busy for %.0f us (%u status polls)\n", us(m.busyTicks), m.busyPolls);
+  CHECK(us(m.busyTicks) > 450 && us(m.busyTicks) < 900 && m.busyPolls >= 1);
+  // Read ROM with one device on the line: its code, family first, CRC last.
+  ow::Rom rom = {};
+  CHECK(m.readBytes(rom.data(), 8) && rom == roms[2] && rom[0] == 0x28 && ow::crc8(rom.data(), 7) == rom[7]);
+  // With two devices their codes come ANDed, bit by bit.
+  CHECK(m.channel(0) && m.reset() && m.writeByte(0x33) && m.readBytes(rom.data(), 8));
+  for (int i = 0; i < 8; i++) CHECK(rom[i] == (roms[0][i] & roms[1][i]));
+
+  // Search ROM with the triplet command finds every device on the selected line and no other.
+  std::vector<ow::Rom> found;
+  CHECK(m.search(found) && found.size() == 2);
+  CHECK(found.size() == 2 && ((found[0] == roms[0] && found[1] == roms[1]) || (found[0] == roms[1] && found[1] == roms[0])));
+  CHECK(m.channel(3) && m.search(found) && found.size() == 1 && found[0] == roms[2]);
+  CHECK(m.channel(5) && m.search(found) && found.empty());
+  // The same search with single bits instead of triplets: read, read, write for the first bit of the code.
+  bool a = false, b = false, c = false;
+  CHECK(m.channel(0) && m.reset() && m.writeByte(0xF0));
+  // Bit 0 of the family code 0x28 is 0 for both: they send 0, then its complement, and stay in for a 0.
+  CHECK(m.bit(true, a) && m.bit(true, b) && !a && b);
+  CHECK(m.bit(false, c) && !c);
+  // Bit 1 is 0 as well; a master that goes the other way has lost them all: from then on the line stays high.
+  CHECK(m.bit(true, a) && m.bit(true, b) && !a && b && m.bit(true, c) && c);
+  CHECK(m.bit(true, a) && m.bit(true, b) && a && b);
+  // A triplet reports what it read and the direction it took.
+  CHECK(m.reset() && m.writeByte(0xF0) && m.command({0x78, 0x80}, &st) && (st & 0xE0) == 0x40);
+  CHECK(us(m.busyTicks) > 120 && us(m.busyTicks) < 500);
+
+  // The scratchpad after power-on: 85 C, TH, TL, configuration, and a CRC that fits.
+  uint8_t pad[9] = {};
+  CHECK(m.readScratchpad(roms[0], pad));
+  CHECK(Bytes(pad, pad + 8) == Bytes({0x50, 0x05, 0x4B, 0x46, 0x7F, 0xFF, 0x0C, 0x10}));
+  // Past the ninth byte the line stays high.
+  CHECK(m.readByte(v) && v == 0xFF);
+  // A device that was not matched says nothing: the line stays high.
+  ow::Rom nobody = ow::makeRom(0x28, 0x123456789ABC);
+  CHECK(m.select(nobody) && m.writeByte(0xBE) && m.readByte(v) && v == 0xFF);
+
+  // Convert T for everybody on the line: read slots say 0 while it runs and 1 when it is done, 20 ms later.
+  CHECK(m.selectAll() && m.writeByte(0x44));
+  const uint64_t t0 = bus.ticks();
+  bool level = true;
+  CHECK(m.bit(true, level) && !level);
+  CHECK(memRead(0x18, OW_SLAVE + OWS_STATE, 1).data == Bytes({OWS_CONVERTING}));
+  uint64_t done = 0;
+  for (int i = 0; i < 2000 && !done; i++) {
+    CHECK(m.bit(true, level));
+    if (level) done = bus.ticks();
+  }
+  std::printf("  conversion: done after %.1f ms\n", us(done - t0) / 1000);
+  CHECK(us(done - t0) > 18500 && us(done - t0) < 21500);
+  CHECK(m.readScratchpad(roms[0], pad) && pad[0] == 0x58 && pad[1] == 0x01 && pad[6] == 0x0C && pad[7] == 0x10);
+  CHECK(m.readScratchpad(roms[1], pad) && pad[0] == 0x60 && pad[1] == 0x01);
+  // The one on the other line was not asked and still shows 85 C.
+  CHECK(m.channel(3) && m.readScratchpad(roms[2], pad) && pad[0] == 0x50 && pad[1] == 0x05);
+  CHECK(memRead(0x18, OW_SLAVE + OWS_CONVERSIONS, 2).data == Bytes({1, 0}) && memRead(0x18, OW_SLAVE + 2 * OW_SLAVE_SIZE + OWS_CONVERSIONS, 2).data == Bytes({0, 0}));
+
+  // A conversion ends whether or not anybody looks: the PC sees the result with the next access of the master.
+  CHECK(m.select(roms[2]) && m.writeByte(0x44));
+  const uint64_t t1 = bus.ticks();
+  while (bus.ticks() - t1 < 25000ull * hal::TICKS_PER_US) std::this_thread::yield();
+  CHECK(m.readScratchpad(roms[2], pad) && pad[0] == 0x5E && pad[1] == 0xFF);
+  // -10.125 C is below TL (70 C): this one answers an alarm search. On line 0 both are below TL as well.
+  CHECK(m.search(found, 0xEC) && found.size() == 1 && found[0] == roms[2]);
+  CHECK(memRead(0x18, OW_SLAVE + 2 * OW_SLAVE_SIZE + OWS_STATE, 1).data == Bytes({OWS_ALARM}));
+
+  // Write scratchpad: TH, TL and the configuration, of which only the resolution bits are kept. Copy scratchpad
+  // stores them (busy for 10 ms), recall brings them back; a new conversion looks at the new limits.
+  CHECK(m.select(roms[2]) && m.writeByte(0x4E) && m.writeByte(0x1E) && m.writeByte(0xE2) && m.writeByte(0xA0));
+  CHECK(m.readScratchpad(roms[2], pad) && pad[2] == 0x1E && pad[3] == 0xE2 && pad[4] == 0x3F);
+  CHECK(memRead(0x18, OW_SLAVE + 2 * OW_SLAVE_SIZE + OWS_EEPROM, 3).data == Bytes({0x4B, 0x46, 0x7F}));
+  CHECK(m.select(roms[2]) && m.writeByte(0x48) && m.bit(true, level) && !level);
+  const uint64_t t2 = bus.ticks();
+  done = 0;
+  for (int i = 0; i < 2000 && !done; i++) {
+    CHECK(m.bit(true, level));
+    if (level) done = bus.ticks();
+  }
+  CHECK(us(done - t2) > 9000 && us(done - t2) < 11500);
+  CHECK(memRead(0x18, OW_SLAVE + 2 * OW_SLAVE_SIZE + OWS_EEPROM, 3).data == Bytes({0x1E, 0xE2, 0x3F}));
+  CHECK(m.select(roms[2]) && m.writeByte(0x4E) && m.writeByte(0x00) && m.writeByte(0x00) && m.writeByte(0x00));
+  CHECK(m.readScratchpad(roms[2], pad) && pad[2] == 0x00 && pad[4] == 0x1F);
+  CHECK(m.select(roms[2]) && m.writeByte(0xB8) && m.bit(true, level) && level);
+  CHECK(m.readScratchpad(roms[2], pad) && pad[2] == 0x1E && pad[3] == 0xE2 && pad[4] == 0x3F);
+  // -10.125 C between -30 C and 30 C: no alarm after the next conversion.
+  CHECK(m.select(roms[2]) && m.writeByte(0x44));
+  for (int i = 0; i < 2000; i++) {
+    CHECK(m.bit(true, level));
+    if (level) break;
+  }
+  CHECK(m.search(found, 0xEC) && found.empty());
+
+  // Read power supply: a parasite powered device pulls the line low. Such a device cannot say that it converts.
+  CHECK(m.select(roms[2]) && m.writeByte(0xB4) && m.bit(true, level) && level);
+  CHECK(memWrite(0x18, OW_SLAVE + 2 * OW_SLAVE_SIZE + OWS_FLAGS, {OWS_FLAG_PRESENT | OWS_FLAG_PARASITE}) == ST_OK);
+  CHECK(m.select(roms[2]) && m.writeByte(0xB4) && m.bit(true, level) && !level);
+  CHECK(m.select(roms[2]) && m.writeByte(0x44) && m.bit(true, level) && level);
+
+  // The strong pullup: SPU set before the byte that needs it, on from the end of that byte, and gone, with the
+  // bit, at the next 1-Wire command.
+  CHECK(m.select(roms[2]) && m.configure(0x05, &v) && v == 0x05);
+  CHECK(m.writeByte(0x44));
+  CHECK(bus.read(0x18, {0xE1, 0xC3}, 1).data == Bytes({0x05}));
+  CHECK(m.reset() && bus.read(0x18, {0xE1, 0xC3}, 1).data == Bytes({0x01}));
+
+  // Overdrive speed: the slots and the reset are shorter.
+  CHECK(m.configure(0x09) && m.reset(&presence) && presence);
+  CHECK(us(m.busyTicks) < 600);
+  CHECK(m.configure(0x01));
+
+  // A device taken off the line (the PC clears its flag) is gone with the next reset.
+  CHECK(memWrite(0x18, OW_SLAVE + 2 * OW_SLAVE_SIZE + OWS_FLAGS, {0}) == ST_OK);
+  CHECK(m.reset(&presence) && !presence && m.search(found) && found.empty());
+  // An unknown function command: nobody answers until the next reset.
+  CHECK(m.channel(0) && m.selectAll() && m.writeByte(0x99) && m.readByte(v) && v == 0xFF);
+  CHECK(get32(memRead(0x18, OW_RESETS, 4).data, 0) > 20 && get32(memRead(0x18, OW_SLOTS, 4).data, 0) > 1000);
+  CHECK(memRead(0x18, OW_LAST_ROM, 2).data == Bytes({0xCC, 0x99}));
+  CHECK(request(CMD_DEV_REMOVE, {0x18}).status == ST_OK);
+}
+
 static void testSample() {
   SECTION("sample device (sensor without registers)");
   CHECK(request(CMD_RESET).status == ST_OK);
@@ -1674,6 +1952,8 @@ int main() {
   testSsd1306();
   testSh110x();
   testPcf8574();
+  testMeasureOverlap();
+  testDs2482();
   testSample();
   testTrace();
   testListen();

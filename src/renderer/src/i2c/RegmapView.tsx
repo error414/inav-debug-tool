@@ -30,8 +30,8 @@ interface ConditionsProps {
   note?: ReactNode
 }
 
-/** A sensor: the conditions it measures, set by the user, and what the flight controller makes of them. */
-export function DeviceConditions({ device, type, memory, onParams, onGenerators, live, note }: ConditionsProps): ReactNode {
+/** The conditions a device measures: for each a value, or a function that moves it in time. Only `type.params`, `device.params` and `device.generators` are looked at. */
+export function ConditionInputs({ device, type, onParams, onGenerators, live }: Omit<ConditionsProps, 'memory' | 'note'>): ReactNode {
   const params = deviceParams(type, device)
   const animated = live && hasGenerators(type, device)
   // Values that follow a function move by themselves: keep what is shown here moving with them.
@@ -46,10 +46,7 @@ export function DeviceConditions({ device, type, memory, onParams, onGenerators,
   const digits = (step: number): number => (step >= 1 ? 0 : step >= 0.1 ? 1 : 2)
   // Text being typed; the device only gets values that are valid.
   const [draft, setDraft] = useState<Record<string, string>>({})
-  const rows = memory && type.describe ? type.describe(memory) : null
   return (
-    <div className="sensor-stage">
-      <div className="sensor-card">
         <div className="sensor-inputs">
           {(type.params ?? []).map((p) => {
             const text = draft[p.key] ?? String(params[p.key])
@@ -161,6 +158,16 @@ export function DeviceConditions({ device, type, memory, onParams, onGenerators,
             )
           })}
         </div>
+  )
+}
+
+/** A sensor: the conditions it measures, set by the user, and what the flight controller makes of them. */
+export function DeviceConditions({ device, type, memory, onParams, onGenerators, live, note }: ConditionsProps): ReactNode {
+  const rows = memory && type.describe ? type.describe(memory) : null
+  return (
+    <div className="sensor-stage">
+      <div className="sensor-card">
+        <ConditionInputs device={device} type={type} onParams={onParams} onGenerators={onGenerators} live={live} />
         {note && <div className="body-medium muted">{note}</div>}
       </div>
       {rows ? (

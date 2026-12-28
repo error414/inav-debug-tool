@@ -432,7 +432,7 @@ export class I2cSimulator {
           if (d.online && type?.measure && this.bridge && this.bridge.firmwareMinor < OFFLINE_KEEPS_MEASURING) stopped = OFFLINE_STOPPED_MEASURING(type.name, this.bridge.firmware)
         }
         // New conditions: look at the device memory again, its behaviour may have something to do.
-        if (JSON.stringify([old.params, old.generators]) !== JSON.stringify([d.params, d.generators])) this.lastSeq.delete(d.address)
+        if (JSON.stringify([old.params, old.generators, old.oneWire, old.oneWireShorted]) !== JSON.stringify([d.params, d.generators, d.oneWire, d.oneWireShorted])) this.lastSeq.delete(d.address)
       }
       this.applied.set(d.id, structuredClone(d))
     }
@@ -468,6 +468,7 @@ export class I2cSimulator {
     const type = deviceType(d.type)
     const bridge = this.bridge
     if (!type || !bridge) throw new Error(`Unknown device type ${d.type}`)
+    if (type.kind === I2cKind.DS2482 && bridge.firmwareMinor < 19) throw new Error(`${type.name} needs bridge firmware 0.19 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
     if (type.kind >= bridge.kinds) throw new Error(`The bridge firmware is too old to simulate ${type.name}`)
     if (type.memSize > bridge.maxMemory) throw new Error(`${type.name} needs more memory than the bridge offers`)
     if (type.writePairs && bridge.firmwareMinor < 2) throw new Error(`${type.name} needs bridge firmware 0.2 or newer (this one is ${bridge.firmware}). Flash the firmware from the firmware folder.`)
@@ -497,7 +498,7 @@ export class I2cSimulator {
     }
     // What the device itself would have ready at power-on, so the first transaction already finds it.
     if (type.behaviour) {
-      for (const w of type.behaviour(deviceParamsAt(type, d, Date.now()), buildResetImage(type))) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), bridge.maxAtomicWrite)
+      for (const w of type.behaviour(deviceParamsAt(type, d, Date.now()), buildResetImage(type), d)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), bridge.maxAtomicWrite)
     }
     if (faulty) await this.sendFaults(client, d)
     if (d.online) await client.request(Cmd.DEV_ONLINE, Uint8Array.of(d.address, 1))
@@ -529,7 +530,7 @@ export class I2cSimulator {
           // Nothing happened to the memory, but conditions that follow a function have moved on.
           const known = this.snapshots.get(config.id)
           if (type.behaviour && this.bridge && known && hasGenerators(type, config)) {
-            for (const w of type.behaviour(deviceParamsAt(type, config, Date.now()), known.data)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), this.bridge.maxAtomicWrite)
+            for (const w of type.behaviour(deviceParamsAt(type, config, Date.now()), known.data, config)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), this.bridge.maxAtomicWrite)
             if (gen !== this.generation || client !== this.client) return
           }
           continue
@@ -545,7 +546,7 @@ export class I2cSimulator {
         // The device reacts to what the master wrote (or to new conditions). Its writes change the memory again,
         // so the next round comes back here until the behaviour has nothing left to do.
         if (type.behaviour && this.bridge) {
-          for (const w of type.behaviour(deviceParamsAt(type, config, Date.now()), mem.data)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), this.bridge.maxAtomicWrite)
+          for (const w of type.behaviour(deviceParamsAt(type, config, Date.now()), mem.data, config)) await client.writeMemory(d.address, w.offset, Uint8Array.from(w.bytes), this.bridge.maxAtomicWrite)
           if (gen !== this.generation || client !== this.client) return
         }
         // The master changed what decides how long a measurement takes (oversampling): tell the bridge.

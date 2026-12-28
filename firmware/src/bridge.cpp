@@ -23,7 +23,7 @@ constexpr uint32_t MAX_DELAY_US = 10000000;
 constexpr uint32_t MIN_HOLD_US = 1000;
 constexpr uint32_t TIMING_BYTES = 24;
 constexpr uint32_t TRACE_PER_FRAME = 256;
-constexpr uint32_t STATS_PER_DEVICE = 26;
+constexpr uint32_t STATS_PER_DEVICE = 31;
 /**
  * Largest memory write applied in one piece. The I2C core copies it between two polls of the bus, so it has to
  * stay well below the time between a START condition and the first clock edge (0.6 us at 400 kHz).
@@ -235,6 +235,8 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
         wr32(q + 14, d->bytesRead);
         wr32(q + 18, d->busyNacks);
         wr32(q + 22, d->faultNacks);
+        wr32(q + 26, d->measOverlaps);
+        q[30] = d->measure.enabled && measuring(d, d->mem[d->measure.trigReg]);
         q += STATS_PER_DEVICE;
         n++;
       }
@@ -306,7 +308,7 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
       // addr, kind, regAddrBytes, flags, memSize u16, timing
       if (len != 6 + TIMING_BYTES) return reply(cmd, seq, ST_BAD_ARG);
       const uint8_t addr = p[0], kind = p[1];
-      const uint32_t memSize = isOled(kind) ? oledMemSize(kind) : kind == KIND_PCF8574 ? PCF8574_MEM : rd16(p + 4);
+      const uint32_t memSize = isOled(kind) ? oledMemSize(kind) : kind == KIND_PCF8574 ? PCF8574_MEM : kind == KIND_DS2482 ? DS2482_MEM : rd16(p + 4);
       // 0x00-0x07 and 0x78-0x7F are reserved by the I2C specification.
       if (addr < 0x08 || addr > 0x77 || kind >= KIND_COUNT || p[2] > 2 || memSize == 0 || memSize > MAX_MEM) return reply(cmd, seq, ST_BAD_ARG);
       if (kind == KIND_SAMPLE && memSize <= SAMPLE_DATA) return reply(cmd, seq, ST_BAD_ARG);
@@ -345,6 +347,7 @@ void Bridge::handle(uint8_t cmd, uint8_t seq, const uint8_t* p, uint32_t len) {
         d->oledCols = kind == KIND_SH1106 ? SH1106_COLS : 128;
         d->oledPages = kind == KIND_SH1107 ? SH1107_PAGES : 8;
       }
+      else if (kind == KIND_DS2482) ds2482Reset(d->mem);
       else memset(d->mem, kind == KIND_PCF8574 ? 0xFF : 0, memSize);  // PCF8574: all pins high after power-on
 
       Op op;

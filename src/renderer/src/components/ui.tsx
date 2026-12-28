@@ -219,18 +219,30 @@ export interface MenuEntry {
   onClick: () => void
 }
 
+/** An entry that opens a second menu to its right, on hover, click or the right arrow key. */
+export interface MenuSubmenu {
+  label: string
+  icon?: string
+  submenu: MenuEntry[]
+}
+
 export interface MenuProps {
   x: number
   y: number
-  items: (MenuEntry | 'divider' | { header: string })[]
+  items: (MenuEntry | MenuSubmenu | 'divider' | { header: string })[]
   onClose: () => void
   children?: ReactNode
 }
 
 /** Popup menu anchored at a screen position; closes on outside click, Escape or selection. */
 export function Menu({ x, y, items, onClose, children }: MenuProps): ReactNode {
+  // The two menus are siblings: the first one scrolls, and would cut off a submenu inside it.
+  const wrap = useRef<HTMLDivElement>(null)
   const ref = useRef<HTMLDivElement>(null)
+  const subRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState({ x, y })
+  // The open submenu: index of its entry, the rectangle of that entry, and where the submenu ended up.
+  const [sub, setSub] = useState<{ index: number; anchor: DOMRect; x: number; y: number; placed: boolean } | null>(null)
 
   useLayoutEffect(() => {
     const el = ref.current
@@ -239,12 +251,33 @@ export function Menu({ x, y, items, onClose, children }: MenuProps): ReactNode {
     setPos({ x: Math.max(8, Math.min(x, window.innerWidth - r.width - 8)), y: Math.max(8, Math.min(y, window.innerHeight - r.height - 8)) })
   }, [x, y])
 
+  // To the right of its entry, first item level with it; to the left when there is no room on the right.
+  useLayoutEffect(() => {
+    const el = subRef.current
+    if (!el || !sub || sub.placed) return
+    const r = el.getBoundingClientRect()
+    const right = sub.anchor.right + r.width + 8 <= window.innerWidth
+    setSub({ ...sub, placed: true, x: Math.max(8, right ? sub.anchor.right : sub.anchor.left - r.width), y: Math.max(8, Math.min(sub.anchor.top - 8, window.innerHeight - r.height - 8)) })
+  }, [sub])
+
+  const openSub = (index: number, el: HTMLElement, focus = false): void => {
+    const anchor = el.getBoundingClientRect()
+    setSub((s) => (s?.index === index ? s : { index, anchor, x: anchor.right, y: anchor.top - 8, placed: false }))
+    if (focus) requestAnimationFrame(() => subRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus())
+  }
+  const subItems = sub && typeof items[sub.index] === 'object' && 'submenu' in (items[sub.index] as object) ? (items[sub.index] as MenuSubmenu).submenu : null
+
   useEffect(() => {
     const down = (e: MouseEvent): void => {
-      if (!ref.current?.contains(e.target as Node)) onClose()
+      if (!wrap.current?.contains(e.target as Node)) onClose()
     }
     const key = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') onClose()
+      // Back from a submenu to the entry that opened it.
+      if (e.key === 'ArrowLeft' && subRef.current?.contains(document.activeElement)) {
+        ref.current?.querySelector<HTMLButtonElement>('.menu-item.active')?.focus()
+        setSub(null)
+      }
     }
     window.addEventListener('mousedown', down, true)
     window.addEventListener('keydown', key)
@@ -256,33 +289,61 @@ export function Menu({ x, y, items, onClose, children }: MenuProps): ReactNode {
     }
   }, [onClose])
 
+  const entry = (item: MenuEntry, i: number, onEnter?: () => void): ReactNode => (
+    <button
+      key={i}
+      type="button"
+      role="menuitem"
+      className="menu-item state"
+      disabled={item.disabled}
+      onMouseEnter={onEnter}
+      onClick={() => {
+        onClose()
+        item.onClick()
+      }}
+    >
+      {item.icon && <Icon name={item.icon} />}
+      {item.label}
+    </button>
+  )
+
   return (
-    <div ref={ref} className="menu" role="menu" style={{ left: pos.x, top: pos.y }}>
-      {items.map((item, i) =>
-        item === 'divider' ? (
-          <div key={i} className="menu-divider" />
-        ) : 'header' in item ? (
-          <div key={i} className="menu-label label-medium">
-            {item.header}
-          </div>
-        ) : (
-          <button
-            key={i}
-            type="button"
-            role="menuitem"
-            className="menu-item state"
-            disabled={item.disabled}
-            onClick={() => {
-              onClose()
-              item.onClick()
-            }}
-          >
-            {item.icon && <Icon name={item.icon} />}
-            {item.label}
-          </button>
-        )
+    <div ref={wrap}>
+      <div ref={ref} className="menu" role="menu" style={{ left: pos.x, top: pos.y }} onScroll={() => setSub(null)}>
+        {items.map((item, i) =>
+          item === 'divider' ? (
+            <div key={i} className="menu-divider" />
+          ) : 'header' in item ? (
+            <div key={i} className="menu-label label-medium">
+              {item.header}
+            </div>
+          ) : 'submenu' in item ? (
+            <button
+              key={i}
+              type="button"
+              role="menuitem"
+              aria-haspopup="menu"
+              aria-expanded={sub?.index === i}
+              className={`menu-item state${sub?.index === i ? ' active' : ''}`}
+              onMouseEnter={(e) => openSub(i, e.currentTarget)}
+              onClick={(e) => openSub(i, e.currentTarget, e.detail === 0)}
+              onKeyDown={(e) => e.key === 'ArrowRight' && openSub(i, e.currentTarget, true)}
+            >
+              {item.icon && <Icon name={item.icon} />}
+              <span className="grow">{item.label}</span>
+              <Icon name="chevron_right" />
+            </button>
+          ) : (
+            entry(item, i, () => setSub(null))
+          )
+        )}
+        {children}
+      </div>
+      {sub && subItems && (
+        <div ref={subRef} className="menu" role="menu" style={{ left: sub.x, top: sub.y, visibility: sub.placed ? 'visible' : 'hidden' }}>
+          {subItems.map((item, i) => entry(item, i))}
+        </div>
       )}
-      {children}
     </div>
   )
 }
